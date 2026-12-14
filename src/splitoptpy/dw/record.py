@@ -145,6 +145,34 @@ class DWRecord:
             )
         return True
 
+    def add_seeded_proposal(
+        self,
+        proposal: Proposal,
+        pq: ProposalPQ,
+    ) -> bool:
+        """Stages a pre-projected proposal and sparse column without recompute.
+
+        Used by Branch-and-Price child nodes to inject valid columns from a
+        shared global pool directly into the node's RMP.
+
+        Args:
+            proposal: Pre-existing subproblem extreme point or ray whose
+                ``dw_iter`` tag is unique within this ``DWRecord``.
+            pq: Matching sparse ``ProposalPQ`` with identical ``block_id``,
+                ``dw_iter``, and ``is_ray``.
+
+        Returns:
+            True if added, False if an identical proposal was already staged.
+        """
+        key = self._proposal_key(proposal)
+        seen = self._seen_keys[proposal.block_id]
+        if key in seen:
+            return False
+        seen.add(key)
+        self.proposals[(proposal.block_id, proposal.dw_iter)] = proposal
+        self.pending_pqs.append(pq)
+        return True
+
     def get_proposal(self, block_id: int, dw_iter: int) -> Proposal:
         """Retrieves a stored proposal in O(1) time.
 

@@ -12,7 +12,7 @@ This document tracks the algorithmic enhancements added to `splitoptpy` across L
 | **Milestone 2** | Multi-cut $\ell_\infty$ Trust-Region Cutting-Plane master for Lagrangian Relaxation (Linderoth & Wright 2003 trust-region management) | **Implemented** |
 | **Milestone 3** | Proximal Bundle Dual QP master for Dantzig-Wolfe (Kiwiel-style adaptive proximal stabilization) | **Implemented** |
 | **Milestone 4** | Column pool management (aging, reduced-cost fixing, inactive-pool pricing) and active primal repair / re-pricing rounding heuristics | **Implemented** |
-| **Milestone 5** | Original-space Branch-and-Price tree search with parent column reuse | Planned |
+| **Milestone 5** | Original-space Branch-and-Price tree search with parent column reuse and memory-bounded safeguards | **Implemented** |
 
 ---
 
@@ -137,6 +137,55 @@ Added two vectorized column-management methods to `SolverBackend`, `HighsBackend
 Implemented two general, problem-agnostic primal heuristics exported from `splitoptpy`:
 - **Restricted Proposal-Pool MIP (`recover_primal_from_pool`, `ProposalPoolCollector`):** Accumulates unique block extreme points visited during dual iterations and solves a compact multiple-choice Restricted Master MIP (selecting one visited proposal per block plus original MOVs subject to master coupling constraints) to certify integer-feasible primal upper bounds with zero extra subproblem solves. Integrated into `LagrangianRelaxation`, `SurrogateLagrangianRelaxation`, and `CuttingPlaneLR` via `heuristic_freq > 0`, feeding discovered upper bounds live into Polyak step sizes and primal-dual gap termination.
 - **Original-Space Rounding with Re-Pricing (`recover_primal_by_repricing`, `DantzigWolfe.reoptimize_with_repricing_rounding`):** Rounds integer variables in original variable space, fixes their bounds inside the subproblems and MOVs, and runs a fast continuous column-generation pass to price missing continuous completions—falling back to a partial-fixing restricted MIP (fixing only variables already near-integral) when full rounding is infeasible.
+
+---
+
+## Milestone 5: Original-Space Branch-and-Price
+
+### 1. Motivation & Design
+
+Heuristic integer recovery (`reoptimize_with_binary_weights` and `recover_primal_by_repricing`) can find strong feasible solutions quickly, but cannot close the global integrality gap to certified optimality when the Dantzig-Wolfe relaxation has fractional original integer variables.
+
+`BranchAndPrice` (`src/splitoptpy/dw/branch_and_price.py`) closes that gap by combining Dantzig-Wolfe column generation at each tree node with **branching directly in original variable space**:
+$$x_j \le \lfloor \bar{x}_j \rfloor \qquad \text{vs.} \qquad x_j \ge \lceil \bar{x}_j \rceil$$
+for fractional integer/binary variables across both subproblem blocks and master-only variables (MOVs). Because every branching decision is simply a variable-bound tightening inside one block subproblem (via `set_var_bounds()`) or one MOV column, **the pricing problem structure never changes**—avoiding the custom master constraints and forbidden-column pricing modifications required by master-variable / Ryan-Foster branching.
+
+### 2. Implementation (`src/splitoptpy/dw/branch_and_price.py`, `src/splitoptpy/dw/dw.py`, `src/splitoptpy/config.py`)
+
+- **Configuration & Results:** Added `BranchAndPriceConfig` (wrapping `DWConfig`) and `BranchAndPriceResult` (exported from `splitoptpy` and `splitoptpy.dw`), supporting both `master_method="simplex"` and `master_method="bundle"` node relaxations.
+- **Zero-Overhead Warm-Start Hooks on `DantzigWolfe`:** Extended `DantzigWolfe.fit()` with optional keyword arguments (`subproblems`, `seed_proposals`, `init_duals`) and added `InfeasibleProblemError(ValueError)`, `DWRecord.add_seeded_proposal()`, `Subproblem.reset_objective()`, `Subproblems.solve_initial_subset()`, and `ProximalBundleMaster.set_center()`. Standard `DantzigWolfe.fit()` / `solve()` calls incur zero hot-loop overhead.
+- **Certified Pruning & Integrality Verification:**
+  - Nodes are fathomed strictly using the **certified Lagrangian lower bound** (`dw.dual_bound`, never the RMP primal objective), ensuring optimal nodes are never erroneously pruned even if CG terminates early or uses inexact MIP pricing (`subproblem.mipgap > 0`).
+  - Original-space integrality is checked directly on `vtypes != "C"`, and every candidate incumbent (from integral nodes or periodic `heuristic_freq` calls to `reoptimize_with_binary_weights` / `recover_primal_by_repricing`) is verified with `is_primal_feasible()` and `evaluate_objective()`.
+  - Pure continuous LPs (zero integer variables) take a dedicated fast path: one root `DantzigWolfe` solve with zero tree or heuristic overhead.
+- **Flexible Tree Search:** Dual-index open queue supporting `"best_first"`, `"depth_first"`, and `"hybrid"` (depth-first plunging until the first incumbent, then best-first) alongside `"most_fractional"` / `"first_fractional"` branching and `branch_mov_first=True`.
+
+### 3. LP Impact, Memory Architecture, and Runtime Trade-Offs
+
+#### Impact on Pure Linear Programs
+- **Direct `DantzigWolfe` usage:** Zero runtime or memory overhead; `BranchAndPrice` is an isolated class and the optional `fit()` warm-start parameters are bypassed outside tree search.
+- **Pure LPs passed to `BranchAndPrice`:** Detected upfront before entering the tree loop (`nodes_explored == 1`, `nodes_pruned == 0`), matching the cost of a single `DantzigWolfe.solve()` call.
+
+#### Preventing Memory Explosion on Large Block-Angular MILPs
+On large multi-block MILPs (e.g., power-system unit-commitment instances with ~150 generator blocks, >12,000 coupling rows, >22,000 continuous MOVs, and >10,000 integer variables), naive Branch-and-Price implementations can consume tens of gigabytes of RAM due to:
+1. Storing **dense** master columns ($12{,}600 \times 8\text{ B} \approx 100\text{ KB}$ per column $\Rightarrow$ ~90 GB at 900,000 columns).
+2. Cloning LP warm-start bases, active column sets, or full primal/dual vectors inside every open tree node.
+3. Unbounded global column pools that never evict stale columns.
+4. High-dimensional QP/interior-point factorizations over tens of thousands of box-bounded MOV dual slacks.
+
+`BranchAndPrice` prevents memory blow-up through six explicit architectural safeguards, with transparent runtime characteristics:
+
+| Safeguard | Memory Benefit | Runtime Effect |
+| :--- | :--- | :--- |
+| **Sparse `ProposalPQ` + $O(1)$ deduplication** | ~50× smaller columns on sparse coupling matrices (~2 KB vs. ~100 KB per column). | **Faster** (lower memory traffic and better cache locality). |
+| **Delta-only `_BnPNode` + dual-cache cutoff** | Open nodes store only modified `(block_id, var_idx, lb, ub)` tuples (~200–500 B/node) and stop retaining `parent_duals` once the open queue exceeds 256 nodes. | **Faster** (no matrix or column-list copies per node). |
+| **Persistent `Subproblems` (`set_var_bounds`)** | Only one set of subproblem solvers exists across the entire tree; bounds are applied and restored in-place inside `try/finally`. | **Much faster** (avoids rebuilding hundreds of MILP subproblems at every node). |
+| **Fresh per-node RMP + immediate `dw.close()`** | Frees C++ master solver handles immediately after each node; keeps active RMP size bounded and guarantees clean `simplex`/`bundle` state. | **Small overhead on huge MOV masters** (negligible on small/medium masters; fraction of a second to rebuild LP skeleton on 12k × 22k MOV masters, typically outweighed by MILP pricing time). |
+| **Capped `_GlobalColumnPool` (`max_pool_size=50_000`)** | Hard $O(1)$ FIFO ceiling on total pooled columns (~100–200 MB max on large UC instances). Configurable (`None` to disable). | **Zero impact** until full; once full, evicted columns may occasionally be re-priced, while per-node pool filtering stays $O(\text{cap})$ instead of scanning millions of columns. |
+| **Memory-capped plunging (`max_open_nodes=2_000`)** | Automatically dives depth-first whenever open nodes exceed the soft threshold, keeping tree frontier memory flat. Configurable (`None` to disable). | **Zero impact** on small/medium trees; on wide trees, diving finds feasible incumbents (UB) earlier at the cost of slightly slower global LB progression while plunging. |
+
+**Practical guidance for high-MOV MILPs:** When a decomposed MILP has thousands of continuous MOVs alongside integer block variables, pair `BranchAndPrice` with `DWConfig(master_method="simplex", stabilization_alpha=0.2, col_age_limit=10)` rather than `master_method="bundle"`, and set realistic `mip_gap_tol`, `timelimit`, and `max_nodes` bounds.
+
 
 
 

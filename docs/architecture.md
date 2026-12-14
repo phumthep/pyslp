@@ -20,7 +20,8 @@ src/splitoptpy/
 │   ├── master.py        # Restricted Master Problem (MasterProblem, BetaColumn)
 │   ├── bundle.py        # ProximalBundleMaster (Kiwiel dual QP master)
 │   ├── subproblems.py   # Pricing subproblems with sparse updates & threading
-│   └── dw.py            # DantzigWolfe coordinator and DWResult
+│   ├── dw.py            # DantzigWolfe coordinator and DWResult
+│   └── branch_and_price.py # Original-space BranchAndPrice tree solver & result
 ├── lr/
 │   ├── lr.py            # LagrangianRelaxation subgradient ascent and LRResult
 │   ├── slblr.py         # SurrogateLagrangianRelaxation (SLBLR) and SLBLRResult
@@ -53,7 +54,8 @@ Key memory properties:
 1. **No dense constraint matrices:** All constraint matrices (`LinearProgram.A`, `MasterData.A_mov`, `BlockData.A_block`, `BlockData.A_master`) are stored as `scipy.sparse.csc_matrix` (and `A_master.T` cached once as CSR for pricing matvecs).
 2. **No monolithic retention:** `parse_mps_dec` frees both the solver's MPS reader and the intermediate `LinearProgram` as soon as `DWProblem` is constructed.
 3. **No duplicate subproblem matrices:** `DWRecord` does not copy `c_j` or `A_master_j`; projections are computed from `Subproblem.block` directly.
-4. **Explicit native cleanup:** `SolverBackend`, `MasterProblem`, `Subproblems`, and `DantzigWolfe` all provide `.close()` (and context manager support) to release C/C++ solver memory promptly.
+4. **Explicit native cleanup:** `SolverBackend`, `MasterProblem`, `Subproblems`, `DantzigWolfe`, and `BranchAndPrice` all provide `.close()` (and context manager support) to release C/C++ solver memory promptly.
+5. **Memory-bounded Branch-and-Price:** Open tree nodes store only compact variable-bound deltas, one persistent `Subproblems` collection is reused via in-place `set_var_bounds()`, per-node masters are closed immediately, and global column reuse is capped by `BranchAndPriceConfig.max_pool_size` (with optional depth-first plunging via `max_open_nodes`).
 
 ---
 

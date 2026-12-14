@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -20,6 +21,10 @@ from splitoptpy.heuristics import (
 )
 from splitoptpy.optim import Proposal, Solution, SolveStatus
 from splitoptpy.problem_class import DWProblem
+
+
+class InfeasibleProblemError(ValueError):
+    """Raised when Dantzig-Wolfe certifies that a problem is infeasible."""
 
 
 @dataclass(slots=True)
@@ -90,6 +95,9 @@ class DantzigWolfe:
         self._block_var_offsets: list[tuple[int, int]] = []
         self._var_names: tuple[str, ...] = ()
         self._a_mov_t: sp.csr_matrix | None = None
+        self._owns_subproblems: bool = True
+        self._init_duals: np.ndarray | None = None
+        self.last_lambdas: np.ndarray | None = None
 
         self.phase: int = 1
         self.dw_iter: int = 0
@@ -98,11 +106,28 @@ class DantzigWolfe:
         self.incre_improve: float = np.inf
         self.solve_as_binary: bool = False
 
-    def fit(self, dw_problem: DWProblem) -> DantzigWolfe:
+    def fit(
+        self,
+        dw_problem: DWProblem,
+        *,
+        subproblems: Subproblems | None = None,
+        seed_proposals: Sequence[tuple[Proposal, ProposalPQ]] | None = None,
+        init_duals: np.ndarray | None = None,
+    ) -> DantzigWolfe:
         """Builds master and subproblem solvers and runs initial iteration 0.
 
         Args:
             dw_problem: Sparse decomposed problem.
+            subproblems: Optional externally-owned ``Subproblems`` collection
+                to reuse across nodes (e.g., in Branch-and-Price). When
+                supplied, ``close()`` leaves these subproblems open for the
+                caller to manage.
+            seed_proposals: Optional pre-projected ``(Proposal, ProposalPQ)``
+                pairs from a parent/global column pool to warm-start the RMP.
+                Blocks that receive at least one extreme-point seed skip their
+                initial iteration-0 subproblem solve.
+            init_duals: Optional initial master dual vector used to warm-start
+                Wentges stabilization or the proximal bundle center.
 
         Returns:
             ``self`` for convenient method chaining.
@@ -111,6 +136,13 @@ class DantzigWolfe:
         self._dw_problem = dw_problem
         self._obj_offset = dw_problem.obj_offset
         self._var_names = dw_problem.var_names
+        self._owns_subproblems = subproblems is None
+        self._init_duals = (
+            self._project_master_duals(init_duals)
+            if init_duals is not None
+            else None
+        )
+        self.last_lambdas = None
         # Pre-transpose A_mov once to evaluate exact MOV Lagrangian dual terms
         # during Wentges-stabilized pricing iterations in O(nnz).
         self._a_mov_t = (
@@ -139,13 +171,19 @@ class DantzigWolfe:
             if self.config.master_method == "bundle"
             else None
         )
-        self.subproblems = Subproblems.from_dw_problem(
-            dw_problem,
-            config=self.config.subproblem,
-            relax=self.config.relax_subproblems,
-            parallel=self.config.parallel_subproblems,
-            max_workers=self.config.max_workers,
-        )
+        if self.bundle_master is not None and self._init_duals is not None:
+            self.bundle_master.set_center(self._init_duals)
+
+        if subproblems is not None:
+            self.subproblems = subproblems
+        else:
+            self.subproblems = Subproblems.from_dw_problem(
+                dw_problem,
+                config=self.config.subproblem,
+                relax=self.config.relax_subproblems,
+                parallel=self.config.parallel_subproblems,
+                max_workers=self.config.max_workers,
+            )
 
         self.phase = 1
         self.dw_iter = 0
@@ -157,14 +195,60 @@ class DantzigWolfe:
         if self.config.verbose:
             print("\n==== DW ITER 0 (Initial Subproblem Proposals) ====")
 
-        init_solutions = self.subproblems.solve_initial()
-        init_all_bounded = True
-        init_subp_db = 0.0
-        for subp, sol in zip(
-            self.subproblems.items, init_solutions, strict=True
+        # Stage any warm-start columns from a parent/global pool using unique
+        # negative dw_iter tags so they never collide with iterations 0, 1, ...
+        seeded_point_blocks: set[int] = set()
+        if seed_proposals:
+            for seed_idx, (prop, pq) in enumerate(seed_proposals):
+                tag = -(seed_idx + 1)
+                tagged_prop = Proposal(
+                    x=prop.x,
+                    objval=prop.objval,
+                    is_ray=prop.is_ray,
+                    dw_iter=tag,
+                    block_id=prop.block_id,
+                )
+                tagged_pq = ProposalPQ(
+                    obj_coeff=pq.obj_coeff,
+                    row_indices=pq.row_indices,
+                    row_values=pq.row_values,
+                    dw_iter=tag,
+                    block_id=pq.block_id,
+                    is_ray=pq.is_ray,
+                )
+                if (
+                    self.record.add_seeded_proposal(tagged_prop, tagged_pq)
+                    and not prop.is_ray
+                ):
+                    seeded_point_blocks.add(prop.block_id)
+
+        missing_blocks = [
+            b
+            for b in range(dw_problem.n_subproblems)
+            if b not in seeded_point_blocks
+        ]
+
+        if not missing_blocks:
+            return self
+
+        if self._owns_subproblems and len(missing_blocks) == (
+            dw_problem.n_subproblems
         ):
+            init_solutions = self.subproblems.solve_initial()
+            solved_subps = self.subproblems.items
+        else:
+            # Persistent subproblems may hold leftover dual objectives from a
+            # previous node; solve_initial_subset resets each block to block.c.
+            init_solutions = self.subproblems.solve_initial_subset(
+                missing_blocks
+            )
+            solved_subps = [self.subproblems.items[b] for b in missing_blocks]
+
+        init_all_bounded = len(missing_blocks) == dw_problem.n_subproblems
+        init_subp_db = 0.0
+        for subp, sol in zip(solved_subps, init_solutions, strict=True):
             if sol.status == SolveStatus.INFEASIBLE:
-                raise ValueError(
+                raise InfeasibleProblemError(
                     f"Subproblem {subp.block_id} is infeasible; original "
                     "problem is infeasible."
                 )
@@ -182,8 +266,13 @@ class DantzigWolfe:
             else:
                 init_subp_db += float(block_db)
 
-        # Seed initial dual bound L(0) for the proximal bundle master.
-        if self.bundle_master is not None and init_all_bounded:
+        # Seed initial dual bound L(0) for the proximal bundle master when
+        # all blocks were solved at pi = 0 (unwarm-started fit).
+        if (
+            self.bundle_master is not None
+            and init_all_bounded
+            and self._init_duals is None
+        ):
             zeros_pi = np.zeros(dw_problem.master_size, dtype=np.float64)
             init_lb = self._compute_dual_bound(
                 used_exact_duals=False,
@@ -349,7 +438,7 @@ class DantzigWolfe:
 
         for subp, sol in zip(subproblems.items, solutions, strict=True):
             if sol.status == SolveStatus.INFEASIBLE:
-                raise ValueError(
+                raise InfeasibleProblemError(
                     f"Subproblem {subp.block_id} is infeasible; original "
                     "problem is infeasible."
                 )
@@ -448,7 +537,7 @@ class DantzigWolfe:
 
         for subp, sol in zip(subproblems.items, solutions, strict=True):
             if sol.status == SolveStatus.INFEASIBLE:
-                raise ValueError(
+                raise InfeasibleProblemError(
                     f"Subproblem {subp.block_id} is infeasible; original "
                     "problem is infeasible."
                 )
@@ -678,7 +767,7 @@ class DantzigWolfe:
                     dw_iter, 1, f_sols, f_lam, f_alpha
                 )
                 if f_added == 0:
-                    raise ValueError(
+                    raise InfeasibleProblemError(
                         "Master problem is infeasible and no Farkas-improving "
                         "proposal exists; the original problem is infeasible."
                     )
@@ -724,6 +813,7 @@ class DantzigWolfe:
         self.dual_bound = best_dual_bound
         self.rmp_gap = rmp_gap
         self.incre_improve = incre_improve
+        self.last_lambdas = bundle.center_pi.copy()
 
         if cfg.recover_integer:
             self.reoptimize_with_binary_weights()
@@ -770,7 +860,10 @@ class DantzigWolfe:
 
         prev_objval: float | None = None
         best_dual_bound = -np.inf
-        incumbent_lambdas: np.ndarray | None = None
+        incumbent_lambdas: np.ndarray | None = (
+            self._init_duals.copy() if self._init_duals is not None else None
+        )
+        last_exact_lambdas: np.ndarray | None = None
         rmp_gap = np.inf
         incre_improve = np.inf
         stall_count = 0
@@ -790,6 +883,8 @@ class DantzigWolfe:
                 break
 
             lambdas, alphas = master.get_duals()
+            if self.phase == 2:
+                last_exact_lambdas = lambdas
 
             if self.phase == 1:
                 if dw_iter == cfg.max_iter:
@@ -805,7 +900,7 @@ class DantzigWolfe:
                     dw_iter, 1, solutions, lambdas, alphas
                 )
                 if added == 0:
-                    raise ValueError(
+                    raise InfeasibleProblemError(
                         "Master problem is infeasible and no Farkas-improving "
                         "proposal exists; the original problem is infeasible."
                     )
@@ -972,6 +1067,10 @@ class DantzigWolfe:
         self.dual_bound = best_dual_bound
         self.rmp_gap = rmp_gap
         self.incre_improve = incre_improve
+        if last_exact_lambdas is not None:
+            self.last_lambdas = last_exact_lambdas.copy()
+        elif incumbent_lambdas is not None:
+            self.last_lambdas = incumbent_lambdas.copy()
 
         if cfg.recover_integer:
             self.reoptimize_with_binary_weights()
@@ -1163,7 +1262,8 @@ class DantzigWolfe:
             self.bundle_master.close()
             self.bundle_master = None
         if self.subproblems is not None:
-            self.subproblems.close()
+            if self._owns_subproblems:
+                self.subproblems.close()
             self.subproblems = None
 
     def __enter__(self) -> DantzigWolfe:

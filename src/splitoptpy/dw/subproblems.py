@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -83,6 +84,19 @@ class Subproblem:
         dual_contrib = np.asarray(self._a_master_t @ lam, dtype=np.float64)
         new_c = dual_contrib if phase == 1 else self.block.c - dual_contrib
         self.solver.set_objective(new_c)
+
+    def reset_objective(self) -> None:
+        """Restores the subproblem objective to its original block cost."""
+        self.solver.set_objective(self.block.c)
+
+    def set_var_bounds(
+        self,
+        col_indices: np.ndarray,
+        lb: np.ndarray,
+        ub: np.ndarray,
+    ) -> None:
+        """Updates variable bounds in-place inside the subproblem solver."""
+        self.solver.set_var_bounds(col_indices, lb, ub)
 
     def solve(self) -> Solution:
         """Solves the subproblem with its current objective."""
@@ -201,6 +215,30 @@ class Subproblems:
             solutions = [subp.solve() for subp in self.items]
 
         for subp, sol in zip(self.items, solutions, strict=True):
+            self._record(subp.block_id, sol)
+        return solutions
+
+    def solve_initial_subset(self, block_ids: Sequence[int]) -> list[Solution]:
+        """Resets objective to ``block.c`` and solves selected subproblems.
+
+        Used when reusing persistent subproblem solvers across Branch-and-Price
+        nodes where only blocks lacking valid seeded columns need an initial
+        proposal.
+        """
+        selected = [self.items[bid] for bid in block_ids]
+        if not selected:
+            return []
+
+        def _solve_init(subp: Subproblem) -> Solution:
+            subp.reset_objective()
+            return subp.solve()
+
+        if self._executor is not None and len(selected) > 1:
+            solutions = list(self._executor.map(_solve_init, selected))
+        else:
+            solutions = [_solve_init(subp) for subp in selected]
+
+        for subp, sol in zip(selected, solutions, strict=True):
             self._record(subp.block_id, sol)
         return solutions
 

@@ -392,6 +392,18 @@ class ProximalBundleMaster:
             )
             self.solver.set_var_bounds(self._pi_cols, eff_lb, eff_ub)
 
+    def set_center(self, center_pi: np.ndarray) -> None:
+        """Sets the proximal stability center (projected to LP dual signs)."""
+        pi = np.asarray(center_pi, dtype=np.float64).reshape(-1)
+        if pi.shape != (self.master_size,):
+            raise ValueError(
+                f"Expected center_pi of shape ({self.master_size},), "
+                f"got {pi.shape}."
+            )
+        clipped = np.clip(pi, self._pi_sign_lb, self._pi_sign_ub)
+        self.center_pi = clipped.copy()
+        self._apply_proximal_term()
+
     def add_cuts(self, pqs: list[ProposalPQ]) -> int:
         """Adds dual cut rows corresponding to staged primal RMP columns.
 

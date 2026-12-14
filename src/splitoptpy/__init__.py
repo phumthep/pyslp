@@ -3,13 +3,19 @@
 from splitoptpy.admm import ADMM, ADMMResult
 from splitoptpy.config import (
     ADMMConfig,
+    BranchAndPriceConfig,
     CuttingPlaneLRConfig,
     DWConfig,
     LRConfig,
     SLBLRConfig,
     SolverConfig,
 )
-from splitoptpy.dw import DantzigWolfe, DWResult
+from splitoptpy.dw import (
+    BranchAndPrice,
+    BranchAndPriceResult,
+    DantzigWolfe,
+    DWResult,
+)
 from splitoptpy.heuristics import (
     PrimalHeuristicResult,
     recover_primal_by_repricing,
@@ -46,6 +52,9 @@ __all__ = [
     "ADMMConfig",
     "ADMMResult",
     "BlockData",
+    "BranchAndPrice",
+    "BranchAndPriceConfig",
+    "BranchAndPriceResult",
     "CuttingPlaneLR",
     "CuttingPlaneLRConfig",
     "CuttingPlaneLRResult",

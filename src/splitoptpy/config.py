@@ -9,11 +9,19 @@ from typing import Literal
 SolverBackendName = Literal["highs", "gurobi"]
 DWMasterMethod = Literal["simplex", "bundle"]
 LRStepRule = Literal["polyak", "diminishing", "normalized", "adam"]
+BnPNodeSelection = Literal["best_first", "depth_first", "hybrid"]
+BnPBranchingRule = Literal["most_fractional", "first_fractional"]
 
 _VALID_BACKENDS: frozenset[str] = frozenset({"highs", "gurobi"})
 _VALID_DW_MASTER_METHODS: frozenset[str] = frozenset({"simplex", "bundle"})
 _VALID_STEP_RULES: frozenset[str] = frozenset(
     {"polyak", "diminishing", "normalized", "adam"}
+)
+_VALID_BNP_NODE_SELECTIONS: frozenset[str] = frozenset(
+    {"best_first", "depth_first", "hybrid"}
+)
+_VALID_BNP_BRANCHING_RULES: frozenset[str] = frozenset(
+    {"most_fractional", "first_fractional"}
 )
 
 
@@ -649,5 +657,104 @@ class CuttingPlaneLRConfig:
             )
 
     def replace(self, **kwargs: object) -> CuttingPlaneLRConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class BranchAndPriceConfig:
+    """Configuration options for original-space Branch-and-Price MILP solving.
+
+    Attributes:
+        dw: ``DWConfig`` used to solve the Dantzig-Wolfe relaxation at each
+            branch-and-bound node. Supports both ``master_method="simplex"``
+            and ``master_method="bundle"``.
+        node_selection: Tree exploration order: ``"best_first"`` (lowest parent
+            lower bound first), ``"depth_first"`` (LIFO plunging), or
+            ``"hybrid"`` (plunge depth-first until the first feasible incumbent
+            is found, then switch to best-first).
+        branching_rule: Rule for picking a fractional integer variable in
+            original space: ``"most_fractional"`` (closest to 0.5) or
+            ``"first_fractional"`` (lowest variable index).
+        branch_mov_first: If True, prefer branching on fractional integer
+            master-only variables (MOVs) before block integer variables.
+        max_nodes: Maximum number of branch-and-bound nodes to explore (>= 1).
+        timelimit: Wall-clock time limit in seconds (> 0).
+        mip_gap_tol: Relative global MIP optimality gap tolerance in percent
+            (>= 0).
+        abs_gap_tol: Absolute global optimality gap tolerance (>= 0).
+        int_tol: Feasibility tolerance for testing whether an integer variable
+            is integral (> 0).
+        heuristic_freq: Frequency (in explored nodes) to invoke primal recovery
+            heuristics on fractional nodes (0 disables periodic heuristics).
+            When > 0, heuristics run at the root node (node 1) and every
+            ``heuristic_freq`` nodes thereafter.
+        reuse_columns: Whether to reuse compatible columns from the global
+            column pool to warm-start child nodes.
+        max_pool_size: Optional hard cap on the number of sparse columns kept
+            in the global column pool (>= 1, or ``None`` for unlimited). When
+            the cap is reached, the oldest columns are evicted to keep RAM
+            strictly bounded.
+        max_open_nodes: Optional soft threshold on open tree nodes (>= 1, or
+            ``None`` to disable). When exceeded under ``"best_first"`` or
+            ``"hybrid"``, the search temporarily plunges depth-first to drain
+            memory and find incumbents.
+        verbose: Whether to print per-node Branch-and-Price progress logs.
+    """
+
+    dw: DWConfig = field(default_factory=DWConfig)
+    node_selection: BnPNodeSelection = "hybrid"
+    branching_rule: BnPBranchingRule = "most_fractional"
+    branch_mov_first: bool = True
+    max_nodes: int = 1000
+    timelimit: float = 600.0
+    mip_gap_tol: float = 1e-4
+    abs_gap_tol: float = 1e-6
+    int_tol: float = 1e-5
+    heuristic_freq: int = 5
+    reuse_columns: bool = True
+    max_pool_size: int | None = 50_000
+    max_open_nodes: int | None = 2_000
+    verbose: bool = False
+
+    def __post_init__(self) -> None:
+        if self.node_selection not in _VALID_BNP_NODE_SELECTIONS:
+            raise ValueError(
+                f"Unsupported node_selection {self.node_selection!r}. "
+                f"Expected one of {sorted(_VALID_BNP_NODE_SELECTIONS)}."
+            )
+        if self.branching_rule not in _VALID_BNP_BRANCHING_RULES:
+            raise ValueError(
+                f"Unsupported branching_rule {self.branching_rule!r}. "
+                f"Expected one of {sorted(_VALID_BNP_BRANCHING_RULES)}."
+            )
+        if self.max_nodes < 1:
+            raise ValueError(f"max_nodes must be >= 1, got {self.max_nodes}.")
+        if self.timelimit <= 0.0:
+            raise ValueError(f"timelimit must be > 0, got {self.timelimit}.")
+        if self.mip_gap_tol < 0.0:
+            raise ValueError(
+                f"mip_gap_tol must be >= 0, got {self.mip_gap_tol}."
+            )
+        if self.abs_gap_tol < 0.0:
+            raise ValueError(
+                f"abs_gap_tol must be >= 0, got {self.abs_gap_tol}."
+            )
+        if self.int_tol <= 0.0:
+            raise ValueError(f"int_tol must be > 0, got {self.int_tol}.")
+        if self.heuristic_freq < 0:
+            raise ValueError(
+                f"heuristic_freq must be >= 0, got {self.heuristic_freq}."
+            )
+        if self.max_pool_size is not None and self.max_pool_size < 1:
+            raise ValueError(
+                f"max_pool_size must be >= 1, got {self.max_pool_size}."
+            )
+        if self.max_open_nodes is not None and self.max_open_nodes < 1:
+            raise ValueError(
+                f"max_open_nodes must be >= 1, got {self.max_open_nodes}."
+            )
+
+    def replace(self, **kwargs: object) -> BranchAndPriceConfig:
         """Returns a copy of this configuration with selected fields updated."""
         return replace(self, **kwargs)
