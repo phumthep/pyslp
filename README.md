@@ -103,6 +103,16 @@ Automatic pure-MOV separation reduces the dualized coupling dimension by **63.5%
 | | | LR Adam(`1.0`, seq) | 300 | `1,742,798.47` | `95.59%` | `20.703 s` (`69.0 ms`) |
 | | | LR Adam(`1.0`, 4 threads) | 300 | `1,742,798.47` | `95.59%` | `19.779 s` (`65.9 ms`) |
 
+### Coupled Binary Knapsack MILP (Where LR Beats Monolithic HiGHS)
+
+On strongly correlated coupled 0-1 knapsack MILPs (`generate_coupled_knapsack_milp`), monolithic branch-and-bound slows down rapidly as binary blocks grow, while parallel Lagrangian Relaxation decomposes into tiny independent knapsack subproblems and produces a dual bound strictly tighter than the LP relaxation:
+
+| Instance (`blocks × vars`, `m₀`) | Monolithic LP Relaxation | Parallel LR Dual LB (4 threads) | Monolithic HiGHS MIP | Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| `12 × 8` (`96` binary, `m₀=4`) | `-1,672.03` | **`-1,651.70`** (`0.47%` gap, `1.19 s`, 25 iters) | `-1,643.96` (`4.23 s`) | **3.5× faster** |
+| `14 × 10` (`140` binary, `m₀=4`) | `-2,504.89` | **`-2,483.12`** (`4.07 s`, 50 iters) | *time limit* (`> 8.0 s`) | **> 2× faster** |
+| `20 × 10` (`200` binary, `m₀=4`) | `-3,640.10` | **`-3,610.13`** (`5.57 s`, 50 iters) | *time limit* (`> 8.0 s`) | **> 1.4× faster** |
+
 ### Key Observations
 
 - **~1,500× memory reduction on Thailand:** Sparse CSC parsing and immediate monolithic-matrix release keep Thailand's decomposed problem at `11.29 MB` in Python memory (vs. `17.11 GB` for a dense float64 constraint matrix), parsing and decomposing 151 blocks in `0.724 s`.

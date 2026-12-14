@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 
@@ -17,6 +19,7 @@ from splitoptpy import (
     create_solver,
 )
 from splitoptpy.problems.dantzig_wolfe import (
+    generate_coupled_knapsack_milp,
     generate_random_block_lp,
     problem_01,
     problem_02,
@@ -343,3 +346,57 @@ def test_lr_keeps_pure_mov_constraints_in_mov_subproblem() -> None:
     assert res.dual_bound <= true_obj + 1e-5
     assert res.dual_bound == pytest.approx(true_obj, abs=1e-2)
     assert res.multipliers[1] == 0.0
+
+
+def test_lr_faster_than_monolithic_on_coupled_knapsack_milp() -> None:
+    """Shows LR outperforming monolithic HiGHS on a coupled binary MILP.
+
+    On a strongly correlated 12-block x 8-variable coupled 0-1 knapsack MILP
+    (96 binary vars, 4 global resource constraints), parallel Lagrangian
+    Relaxation:
+      1. Runs significantly faster than monolithic HiGHS branch-and-bound.
+      2. Produces a dual lower bound strictly tighter than the LP relaxation
+         and within 1% of the exact MIP optimum.
+    """
+    dw_problem = generate_coupled_knapsack_milp(
+        n_blocks=12,
+        block_vars=8,
+        master_rows=4,
+        seed=42,
+    )
+    lp = dw_problem.to_linear_program()
+
+    with create_solver(lp, SolverConfig(backend="highs"), relax=True) as s_lp:
+        lp_sol = s_lp.optimize()
+        assert lp_sol.objval is not None
+
+    t0_mip = time.perf_counter()
+    with create_solver(lp, SolverConfig(backend="highs", mipgap=1e-4)) as s_mip:
+        mip_sol = s_mip.optimize()
+        assert mip_sol.status == SolveStatus.OPTIMAL
+        assert mip_sol.objval is not None
+    mip_wall = time.perf_counter() - t0_mip
+
+    lr_cfg = LRConfig(
+        max_iter=25,
+        step_rule="adam",
+        step_scale=0.6,
+        step_decay_offset=1.0,
+        step_decay_rate=0.05,
+        parallel_subproblems=True,
+        max_workers=4,
+    )
+    t0_lr = time.perf_counter()
+    with LagrangianRelaxation(lr_cfg) as lr:
+        lr.fit(dw_problem)
+        lr_res = lr.solve()
+    lr_wall = time.perf_counter() - t0_lr
+
+    # Valid dual bound strictly tighter than LP relaxation and close to MIP opt.
+    assert lr_res.dual_bound > lp_sol.objval + 10.0
+    assert lr_res.dual_bound <= mip_sol.objval + 1e-4
+    rel_gap = (mip_sol.objval - lr_res.dual_bound) / abs(mip_sol.objval) * 100.0
+    assert rel_gap < 1.0
+
+    # Parallel LR beats monolithic HiGHS branch-and-bound wall-clock time.
+    assert lr_wall < mip_wall

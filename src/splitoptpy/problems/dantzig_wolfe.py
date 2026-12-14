@@ -194,3 +194,77 @@ def generate_random_block_lp(
         blocks=tuple(blocks),
         name=f"random_block_{n_blocks}x{block_cols}",
     )
+
+
+def generate_coupled_knapsack_milp(
+    n_blocks: int = 12,
+    block_vars: int = 8,
+    master_rows: int = 4,
+    seed: int = 42,
+) -> DWProblem:
+    """Generates a strongly correlated coupled binary knapsack MILP.
+
+    Each block is a 0-1 knapsack subproblem whose item profits are strongly
+    correlated with local and global resource weights—a classic combinatorial
+    structure that produces hard monolithic branch-and-bound trees while
+    decomposing into fast independent subproblems under Lagrangian Relaxation.
+
+    Args:
+        n_blocks: Number of independent 0-1 knapsack subproblem blocks.
+        block_vars: Number of binary decision variables per block.
+        master_rows: Number of shared global resource capacity constraints.
+        seed: Random number generator seed.
+
+    Returns:
+        A feasible, bounded binary ``DWProblem``.
+    """
+    rng = np.random.default_rng(seed)
+    blocks: list[BlockData] = []
+    master_rhs = np.zeros(master_rows, dtype=np.float64)
+
+    for k in range(n_blocks):
+        w_blk = rng.integers(10, 50, size=(1, block_vars)).astype(np.float64)
+        w_mst = rng.integers(5, 30, size=(master_rows, block_vars)).astype(
+            np.float64
+        )
+        c_k = -(
+            w_blk[0]
+            + 0.5 * w_mst.mean(axis=0)
+            + rng.uniform(-1.0, 1.0, size=block_vars)
+        )
+        rhs_k = np.array([0.48 * float(w_blk.sum())], dtype=np.float64)
+        master_rhs += 0.44 * w_mst.sum(axis=1)
+
+        blocks.append(
+            BlockData(
+                block_id=k,
+                c=c_k,
+                A_block=sp.csc_matrix(w_blk),
+                A_master=sp.csc_matrix(w_mst),
+                rhs=rhs_k,
+                senses=np.array(["L"], dtype="<U1"),
+                lb=np.zeros(block_vars, dtype=np.float64),
+                ub=np.ones(block_vars, dtype=np.float64),
+                vtypes=np.full(block_vars, "B", dtype="<U1"),
+                var_names=tuple(f"x_{k}_{j}" for j in range(block_vars)),
+                constr_names=(f"knap_{k}",),
+            )
+        )
+
+    master = MasterData(
+        rhs=master_rhs,
+        senses=np.full(master_rows, "L", dtype="<U1"),
+        constr_names=tuple(f"res_{i}" for i in range(master_rows)),
+        c_mov=np.empty(0, dtype=np.float64),
+        A_mov=sp.csc_matrix((master_rows, 0), dtype=np.float64),
+        lb_mov=np.empty(0, dtype=np.float64),
+        ub_mov=np.empty(0, dtype=np.float64),
+        vtypes_mov=np.empty(0, dtype="<U1"),
+        var_names_mov=(),
+    )
+
+    return DWProblem(
+        master=master,
+        blocks=tuple(blocks),
+        name=f"coupled_knapsack_{n_blocks}x{block_vars}",
+    )
