@@ -21,7 +21,8 @@ src/splitoptpy/
 │   └── dw.py            # DantzigWolfe coordinator and DWResult
 ├── lr/
 │   ├── lr.py            # LagrangianRelaxation subgradient ascent and LRResult
-│   └── slblr.py         # SurrogateLagrangianRelaxation (SLBLR) and SLBLRResult
+│   ├── slblr.py         # SurrogateLagrangianRelaxation (SLBLR) and SLBLRResult
+│   └── cutting_plane.py # CuttingPlaneLR (multi-cut trust-region master) and result
 ├── admm/
 │   └── admm.py          # 2-Block Sharing ADMM and ADMMResult
 └── problems/

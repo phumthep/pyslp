@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 import time
-from typing import Any
+from typing import Any, Literal
 
 import highspy as hp
 import numpy as np
@@ -261,6 +261,56 @@ class SolverBackend(ABC):
             col_indices: 1D int32 array of column indices to update.
             vtypes: Sequence of canonical variable types ('C', 'B', 'I').
         """
+
+    @abstractmethod
+    def add_row(
+        self,
+        col_indices: np.ndarray,
+        col_values: np.ndarray,
+        lb: float = -np.inf,
+        ub: float = np.inf,
+        name: str = "",
+    ) -> int:
+        """Appends a single sparse linear constraint ``lb <= a^T x <= ub``.
+
+        Args:
+            col_indices: 1D int32 array of variable indices with nonzeros.
+            col_values: 1D float64 array of matching nonzero coefficients.
+            lb: Row lower bound (``-np.inf`` for ``<=`` constraints).
+            ub: Row upper bound (``+np.inf`` for ``>=`` constraints).
+            name: Optional constraint name.
+
+        Returns:
+            Zero-based row index of the newly added constraint.
+        """
+
+    @abstractmethod
+    def set_var_bounds(
+        self,
+        col_indices: np.ndarray,
+        lb: np.ndarray,
+        ub: np.ndarray,
+    ) -> None:
+        """Updates lower and upper bounds for selected variables in batch.
+
+        Args:
+            col_indices: 1D int32 array of column indices to update.
+            lb: 1D float64 array of new lower bounds.
+            ub: 1D float64 array of new upper bounds.
+        """
+
+    def set_lp_method(
+        self,
+        method: Literal["auto", "simplex", "barrier"] = "auto",
+        crossover: bool = True,
+    ) -> None:
+        """Selects the LP solve algorithm (simplex vs. interior-point).
+
+        Args:
+            method: One of ``"auto"``, ``"simplex"``, or ``"barrier"``.
+            crossover: Whether barrier/IPM runs crossover to a basic solution.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def fix_vars(
@@ -791,6 +841,72 @@ class HighsBackend(SolverBackend):
                 np.ones(bin_idx.size, dtype=np.float64),
             )
 
+    def add_row(
+        self,
+        col_indices: np.ndarray,
+        col_values: np.ndarray,
+        lb: float = -np.inf,
+        ub: float = np.inf,
+        name: str = "",
+    ) -> int:
+        """Appends a sparse linear constraint row to the HiGHS model."""
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        vals = np.asarray(col_values, dtype=np.float64).reshape(-1)
+        if idx.shape != vals.shape:
+            raise ValueError("col_indices and col_values must match in length.")
+        lo = float(lb) if np.isfinite(lb) else -hp.kHighsInf
+        hi = float(ub) if np.isfinite(ub) else hp.kHighsInf
+
+        row_idx = self._num_constrs
+        status = self._highs.addRow(lo, hi, int(idx.size), idx, vals)
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError(f"HiGHS failed to add row {name!r}.")
+        self._num_constrs += 1
+        return row_idx
+
+    def set_var_bounds(
+        self,
+        col_indices: np.ndarray,
+        lb: np.ndarray,
+        ub: np.ndarray,
+    ) -> None:
+        """Updates variable lower and upper bounds in one HiGHS C++ call."""
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        lo_arr = np.asarray(lb, dtype=np.float64).reshape(-1)
+        hi_arr = np.asarray(ub, dtype=np.float64).reshape(-1)
+        if idx.shape != lo_arr.shape or idx.shape != hi_arr.shape:
+            raise ValueError("col_indices, lb, and ub must have equal length.")
+        if idx.size == 0:
+            return
+        lo_clean = np.where(np.isfinite(lo_arr), lo_arr, -hp.kHighsInf)
+        hi_clean = np.where(np.isfinite(hi_arr), hi_arr, hp.kHighsInf)
+        status = self._highs.changeColsBounds(
+            int(idx.size), idx, lo_clean, hi_clean
+        )
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError("HiGHS failed to update variable bounds.")
+
+    def set_lp_method(
+        self,
+        method: Literal["auto", "simplex", "barrier"] = "auto",
+        crossover: bool = True,
+    ) -> None:
+        """Configures HiGHS LP solver algorithm and barrier crossover."""
+        solver_map = {
+            "auto": "choose",
+            "simplex": "simplex",
+            "barrier": "ipm",
+        }
+        if method not in solver_map:
+            raise ValueError(
+                f"Unsupported LP method {method!r}. "
+                "Expected 'auto', 'simplex', or 'barrier'."
+            )
+        self._highs.setOptionValue("solver", solver_map[method])
+        self._highs.setOptionValue(
+            "run_crossover", "on" if crossover else "off"
+        )
+
     def fix_vars(
         self,
         col_indices: np.ndarray,
@@ -1203,6 +1319,84 @@ class GurobiBackend(SolverBackend):
         target_vars = [self._vars[int(i)] for i in idx]
         gp_types = [vtype_map[vt] for vt in vtypes_norm]
         self._model.setAttr("VType", target_vars, gp_types)
+
+    def add_row(
+        self,
+        col_indices: np.ndarray,
+        col_values: np.ndarray,
+        lb: float = -np.inf,
+        ub: float = np.inf,
+        name: str = "",
+    ) -> int:
+        """Appends a sparse linear constraint row to the Gurobi model."""
+        gp = self._import_gurobipy()
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        vals = np.asarray(col_values, dtype=np.float64).reshape(-1)
+        if idx.shape != vals.shape:
+            raise ValueError("col_indices and col_values must match in length.")
+
+        row_vars = [self._vars[int(i)] for i in idx]
+        expr = gp.LinExpr(vals.tolist(), row_vars)
+        row_idx = len(self._constrs)
+        row_name = name if name else f"row_{row_idx}"
+
+        has_lb = bool(np.isfinite(lb))
+        has_ub = bool(np.isfinite(ub))
+        if has_lb and has_ub:
+            if abs(ub - lb) <= 1e-12:
+                constr = self._model.addLConstr(
+                    expr, gp.GRB.EQUAL, float(lb), name=row_name
+                )
+            else:
+                constr = self._model.addRange(
+                    expr, float(lb), float(ub), name=row_name
+                )
+        elif has_ub:
+            constr = self._model.addLConstr(
+                expr, gp.GRB.LESS_EQUAL, float(ub), name=row_name
+            )
+        elif has_lb:
+            constr = self._model.addLConstr(
+                expr, gp.GRB.GREATER_EQUAL, float(lb), name=row_name
+            )
+        else:
+            raise ValueError("Row must have at least one finite bound.")
+
+        self._constrs.append(constr)
+        return row_idx
+
+    def set_var_bounds(
+        self,
+        col_indices: np.ndarray,
+        lb: np.ndarray,
+        ub: np.ndarray,
+    ) -> None:
+        """Updates variable lower and upper bounds in batch via Gurobi."""
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        lo_arr = np.asarray(lb, dtype=np.float64).reshape(-1)
+        hi_arr = np.asarray(ub, dtype=np.float64).reshape(-1)
+        if idx.shape != lo_arr.shape or idx.shape != hi_arr.shape:
+            raise ValueError("col_indices, lb, and ub must have equal length.")
+        if idx.size == 0:
+            return
+        target_vars = [self._vars[int(i)] for i in idx]
+        self._model.setAttr("LB", target_vars, lo_arr)
+        self._model.setAttr("UB", target_vars, hi_arr)
+
+    def set_lp_method(
+        self,
+        method: Literal["auto", "simplex", "barrier"] = "auto",
+        crossover: bool = True,
+    ) -> None:
+        """Configures Gurobi LP method and barrier crossover."""
+        method_map = {"auto": -1, "simplex": 1, "barrier": 2}
+        if method not in method_map:
+            raise ValueError(
+                f"Unsupported LP method {method!r}. "
+                "Expected 'auto', 'simplex', or 'barrier'."
+            )
+        self._model.setParam("Method", method_map[method])
+        self._model.setParam("Crossover", -1 if crossover else 0)
 
     def fix_vars(
         self,

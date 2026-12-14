@@ -3,6 +3,7 @@
 from splitoptpy.admm import ADMM, ADMMResult
 from splitoptpy.config import (
     ADMMConfig,
+    CuttingPlaneLRConfig,
     DWConfig,
     LRConfig,
     SLBLRConfig,
@@ -10,6 +11,8 @@ from splitoptpy.config import (
 )
 from splitoptpy.dw import DantzigWolfe, DWResult
 from splitoptpy.lr import (
+    CuttingPlaneLR,
+    CuttingPlaneLRResult,
     LagrangianRelaxation,
     LRResult,
     SLBLRResult,
@@ -38,6 +41,9 @@ __all__ = [
     "ADMMConfig",
     "ADMMResult",
     "BlockData",
+    "CuttingPlaneLR",
+    "CuttingPlaneLRConfig",
+    "CuttingPlaneLRResult",
     "DWConfig",
     "DWProblem",
     "DWResult",

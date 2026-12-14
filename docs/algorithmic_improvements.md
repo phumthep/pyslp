@@ -9,7 +9,7 @@ This document tracks the algorithmic enhancements added to `splitoptpy` across L
 | Milestone | Scope | Status |
 | :--- | :--- | :---: |
 | **Milestone 1** | Certified MIP dual bounds (`Solution.dual_bound`), integer MOV relaxation/restoration in DW, serious-step Wentges stabilization with stabilized dual bounds, and `improve_patience` | **Implemented** |
-| **Milestone 2** | Multi-cut $\ell_\infty$ Trust-Region Cutting-Plane master for Lagrangian Relaxation (Linderoth & Wright 2003 trust-region management) | Planned |
+| **Milestone 2** | Multi-cut $\ell_\infty$ Trust-Region Cutting-Plane master for Lagrangian Relaxation (Linderoth & Wright 2003 trust-region management) | **Implemented** |
 | **Milestone 3** | Proximal Bundle Dual QP master for Dantzig-Wolfe (Kiwiel-style adaptive proximal stabilization) | Planned |
 | **Milestone 4** | Column pool management (aging, reduced-cost fixing, inactive-pool pricing) and active primal repair / re-pricing rounding heuristics | Planned |
 | **Milestone 5** | Original-space Branch-and-Price tree search with parent column reuse | Planned |
@@ -53,3 +53,43 @@ This document tracks the algorithmic enhancements added to `splitoptpy` across L
 - **Motivation:** Single-iteration relative-improvement stopping (`improve_tol`) can halt prematurely on degenerate RMP plateaus where the primal objective is flat for 1–2 iterations before dropping.
 - **Implementation (`src/splitoptpy/config.py`, `src/splitoptpy/dw/dw.py`):**
   - Added `DWConfig.improve_patience: int = 1` (backward-compatible default of `1`), requiring `improve_patience` consecutive Phase II iterations with improvement $\le \text{improve\_tol}$ before terminating.
+
+---
+
+## Milestone 2: Multi-Cut Trust-Region Cutting-Plane Lagrangian Relaxation
+
+### 1. Motivation
+
+First-order Lagrangian subgradient methods (`LagrangianRelaxation`, `SurrogateLagrangianRelaxation`) rely solely on local subgradient memory (or divergence halfspaces): they can stall on sharply ill-conditioned dual ridges and cannot certify closeness to the Lagrangian dual optimum $L(\mu^*)$ without a tight primal upper bound.
+
+A disaggregated (multi-cut) cutting-plane master with $\ell_\infty$ trust-region stabilization accumulates polyhedral curvature across iterations for each block independently and provides an explicit upper bound $\hat{m}^k \ge L(\mu^*)$ on the dual problem itself.
+
+### 2. Solver Backend Primitives (`src/splitoptpy/optim.py`)
+
+Added three vectorized primitives to `SolverBackend`, `HighsBackend`, and `GurobiBackend` to support cutting-plane, bundle, and branch-and-price master solvers:
+- `add_row(col_indices, col_values, lb, ub, name)`: Appends sparse linear constraints directly to the native solver.
+- `set_var_bounds(col_indices, lb, ub)`: Batch-updates variable lower and upper bounds in a single C/C++ call (used for $\ell_\infty$ trust-region box updates).
+- `set_lp_method(method, crossover)`: Switches between `"auto"`, `"simplex"`, and `"barrier"` (interior-point without crossover for analytic-center multipliers).
+
+### 3. Multi-Cut Trust-Region Master (`src/splitoptpy/lr/cutting_plane.py`)
+
+Implemented `CuttingPlaneLR`, `CuttingPlaneLRResult`, and `CuttingPlaneLRConfig` (exported from `splitoptpy` and `splitoptpy.lr`):
+
+- **Coupling vs. Pure-MOV Partitioning:** Keeps pure master-only constraints primal-enforced inside a dedicated MOV subproblem, dualizing only coupling rows $C$.
+- **Disaggregated Multi-Cut Model (`multicut=True`):** Assigns one epigraph variable $\theta_u$ per block (plus one for the MOV unit when present) and solves the outer-approximation master LP:
+  $$\max_{\theta, \mu} \; c_0 - b_C^\top \mu + \sum_u \theta_u \quad \text{s.t.} \quad \theta_u - (A_{u,C} x_u^k)^\top \mu \le c_u^\top x_u^k, \qquad \mu \in [\mu_{\text{lb}}, \mu_{\text{ub}}] \cap [\hat{\mu} - \Delta, \hat{\mu} + \Delta]$$
+  Also supports single-cut aggregation (`multicut=False`).
+- **Exact Dual Feasibility Cuts:** When a block or MOV subproblem returns an unbounded primal ray $r_u^k$ with negative reduced cost, adds the exact dual-domain cut $-(A_{u,C} r_u^k)^\top \mu \le c_u^\top r_u^k$ to permanently exclude that unbounded dual halfspace.
+- **Linderoth & Wright (2003) Trust-Region Management:**
+  - *Serious step:* Accepts $\hat{\mu} \leftarrow \mu^k$ when $L_{\text{cert}}(\mu^k) \ge L_{\text{best}} + m_L (\hat{m}^k - L_{\text{best}})$, doubling $\Delta$ (up to `tr_max_radius`) if $\mu^k$ hits an active trust-region face with $\ge m_R$ of predicted ascent.
+  - *Null step:* Computes the disagreement ratio $\rho$ from the actual drop and linearization error $e_{\text{lin}}$ at $\hat{\mu}$, shrinking $\Delta$ down to `tr_min_radius` when $\rho \ge 3$ or after `null_step_patience` consecutive null steps with $\rho \in (1, 3)$.
+  - *Boundary distinction & safety guards:* Distinguishes active trust-region faces from natural dual sign bounds ($\mu_i \ge 0$ / $\mu_i \le 0$), expands $\Delta$ if a tight box conflicts with feasibility cuts or masks global optimality, and falls back to simplex if barrier (`use_barrier=True`) encounters numerical issues.
+- **Certified Stopping Criteria:** Terminates when the outer-approximation dual gap $(\hat{m}^k - L_{\text{best}}) / \max(|\hat{m}^k|, |L_{\text{best}}|, 10^{-10})$ falls below `dual_gap_tol` (adjusted by `subproblem.mipgap` on MILPs) at an unconstrained/interior optimum, or when the primal-dual gap meets `primal_gap_tol`.
+
+### 4. Empirical Observations
+
+- **Coupled 12×8 Binary Knapsack MILP (`4` coupling rows, `4` threads):** Converges to the exact Lagrangian dual optimum (`-1,647.3490`, `0.00000%` dual outer-approximation gap, `0.21%` from monolithic MIP optimum) in **7 iterations / 0.42 s** (vs. `25` iterations / `1.19 s` to `-1,651.70` for first-order LR, and `4.23 s` for monolithic HiGHS).
+- **PowNet Laos LP (`144` coupling rows, `3,024` pure-MOV rows):** Reaches the exact optimum (`408,467.6773`, `0.00000%` error) in **137 iterations / 2.28 s** (vs. `2.21%` gap for `LR Adam` and `25.70%` gap for `LR Polyak+CFM`).
+- **Large pure-MOV network subproblems (e.g., PowNet Cambodia):** When a single MOV subproblem contains thousands of network variables and constraints, outer-approximating $L_{\text{mov}}(\mu)$ via cutting planes requires many cuts; keeping MOVs directly inside the master LP/QP (as in Dantzig-Wolfe / Milestone 3's Proximal Bundle DW master) is better suited for that regime.
+
+

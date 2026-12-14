@@ -182,3 +182,44 @@ def test_highs_mip_returns_certified_dual_bound_with_loose_mipgap() -> None:
         assert loose_sol.dual_bound is not None
         assert loose_sol.dual_bound <= exact_sol.objval + 1e-6
         assert loose_sol.dual_bound <= loose_sol.objval + 1e-6
+
+
+def test_highs_add_row_set_var_bounds_and_lp_method() -> None:
+    # Start with min -x - 2y on [0, 10]^2, no constraints -> obj = -30.
+    backend = HighsBackend.from_parts(
+        c=np.array([-1.0, -2.0]),
+        A=sp.csc_matrix((0, 2), dtype=np.float64),
+        rhs=np.empty(0, dtype=np.float64),
+        senses=np.empty(0, dtype="<U1"),
+        lb=np.array([0.0, 0.0]),
+        ub=np.array([10.0, 10.0]),
+        vtypes=np.array(["C", "C"]),
+        var_names=["x", "y"],
+        constr_names=[],
+    )
+    with backend:
+        # Add constraint x + y <= 4 -> opt x=0, y=4, obj=-8.
+        row_idx = backend.add_row(
+            col_indices=np.array([0, 1], dtype=np.int32),
+            col_values=np.array([1.0, 1.0]),
+            lb=-np.inf,
+            ub=4.0,
+            name="cap",
+        )
+        assert row_idx == 0
+        assert backend.num_constrs == 1
+        sol1 = backend.optimize()
+        assert sol1.status == SolveStatus.OPTIMAL
+        assert sol1.objval == pytest.approx(-8.0, abs=1e-6)
+
+        # Tighten y <= 2 via set_var_bounds -> opt x=2, y=2, obj=-6.
+        backend.set_var_bounds(
+            col_indices=np.array([0, 1], dtype=np.int32),
+            lb=np.array([0.0, 0.0]),
+            ub=np.array([10.0, 2.0]),
+        )
+        backend.set_lp_method("barrier", crossover=False)
+        sol2 = backend.optimize()
+        assert sol2.status == SolveStatus.OPTIMAL
+        assert sol2.objval == pytest.approx(-6.0, abs=1e-5)
+        np.testing.assert_allclose(sol2.x, [2.0, 2.0], atol=1e-4)

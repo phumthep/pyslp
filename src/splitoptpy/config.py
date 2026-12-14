@@ -416,3 +416,135 @@ class SLBLRConfig:
     def replace(self, **kwargs: object) -> SLBLRConfig:
         """Returns a copy of this configuration with selected fields updated."""
         return replace(self, **kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class CuttingPlaneLRConfig:
+    """Configuration for Multi-Cut Trust-Region Cutting-Plane LR.
+
+    Maximizes the concave Lagrangian dual function ``L(mu)`` via an outer-
+    approximation master LP stabilized by an adaptive L-infinity trust region
+    (Linderoth & Wright, 2003). Supports disaggregated multi-cut models (one
+    epigraph variable per block plus optional MOV unit) as well as single-cut
+    aggregation and optional interior-point (analytic-center) master solves.
+
+    Attributes:
+        max_iter: Maximum number of cutting-plane master iterations (>= 1).
+        multicut: If True (default), create one epigraph variable per block
+            (plus one for the MOV subproblem when present) to preserve
+            per-block dual curvature; if False, aggregate into a single
+            epigraph variable.
+        trust_region: Whether to stabilize dual iterates with an adaptive
+            L-infinity trust-region box around the best dual center.
+        tr_init_radius: Initial trust-region radius ``Delta_0 > 0``.
+        tr_min_radius: Lower floor on the trust-region radius (> 0).
+        tr_max_radius: Upper cap on the trust-region radius
+            (>= ``tr_min_radius``).
+        serious_step_tol: Sufficient-ascent parameter ``m_L`` in ``(0, 1)``
+            controlling acceptance of a new stability center.
+        expand_step_tol: Boundary-expansion threshold ``m_R`` in
+            ``[serious_step_tol, 1)``; when a serious step hits the trust-
+            region boundary and achieves at least ``m_R`` of predicted ascent,
+            the radius doubles.
+        null_step_patience: Consecutive null steps before a moderate
+            disagreement ratio triggers trust-region contraction (>= 1).
+        dual_gap_tol: Relative outer-approximation gap tolerance (%) between
+            the cutting-plane master upper bound and best certified dual lower
+            bound (>= 0).
+        primal_gap_tol: Relative primal-dual gap tolerance (%) when a finite
+            primal upper bound is known (>= 0).
+        cut_tol: Minimum cut violation required before adding a new cut row to
+            the master LP (>= 0).
+        max_stalls: Consecutive non-improving iterations with zero new cuts
+            added before terminating cleanly (>= 1).
+        use_barrier: Whether to solve the cutting-plane master LP with an
+            interior-point (barrier, no-crossover) solver to obtain analytic-
+            center multipliers, falling back to simplex on numerical issues.
+        upper_bound: Optional known primal upper bound for gap tracking.
+        relax_subproblems: Whether to relax subproblem integrality constraints.
+        parallel_subproblems: Whether to solve independent subproblems
+            concurrently using a thread pool.
+        max_workers: Optional worker thread cap when ``parallel_subproblems``
+            is True.
+        verbose: Whether to print per-iteration cutting-plane progress logs.
+        master: Solver configuration for the cutting-plane master LP.
+        subproblem: Solver configuration for the Lagrangian subproblems.
+    """
+
+    max_iter: int = 200
+    multicut: bool = True
+    trust_region: bool = True
+    tr_init_radius: float = 100.0
+    tr_min_radius: float = 1e-2
+    tr_max_radius: float = 1e4
+    serious_step_tol: float = 1e-4
+    expand_step_tol: float = 0.5
+    null_step_patience: int = 3
+    dual_gap_tol: float = 1e-4
+    primal_gap_tol: float = 1e-4
+    cut_tol: float = 1e-6
+    max_stalls: int = 5
+    use_barrier: bool = False
+    upper_bound: float | None = None
+    relax_subproblems: bool = False
+    parallel_subproblems: bool = False
+    max_workers: int | None = None
+    verbose: bool = False
+    master: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=True)
+    )
+    subproblem: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=True)
+    )
+
+    def __post_init__(self) -> None:
+        if self.max_iter < 1:
+            raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
+        if self.tr_init_radius <= 0.0:
+            raise ValueError(
+                f"tr_init_radius must be > 0, got {self.tr_init_radius}."
+            )
+        if self.tr_min_radius <= 0.0:
+            raise ValueError(
+                f"tr_min_radius must be > 0, got {self.tr_min_radius}."
+            )
+        if self.tr_max_radius < self.tr_min_radius:
+            raise ValueError(
+                f"tr_max_radius ({self.tr_max_radius}) must be >= "
+                f"tr_min_radius ({self.tr_min_radius})."
+            )
+        if not (0.0 < self.serious_step_tol < 1.0):
+            raise ValueError(
+                "serious_step_tol must be in (0, 1), "
+                f"got {self.serious_step_tol}."
+            )
+        if not (self.serious_step_tol <= self.expand_step_tol < 1.0):
+            raise ValueError(
+                "expand_step_tol must be in [serious_step_tol, 1), "
+                f"got {self.expand_step_tol}."
+            )
+        if self.null_step_patience < 1:
+            raise ValueError(
+                "null_step_patience must be >= 1, "
+                f"got {self.null_step_patience}."
+            )
+        if self.dual_gap_tol < 0.0:
+            raise ValueError(
+                f"dual_gap_tol must be >= 0, got {self.dual_gap_tol}."
+            )
+        if self.primal_gap_tol < 0.0:
+            raise ValueError(
+                f"primal_gap_tol must be >= 0, got {self.primal_gap_tol}."
+            )
+        if self.cut_tol < 0.0:
+            raise ValueError(f"cut_tol must be >= 0, got {self.cut_tol}.")
+        if self.max_stalls < 1:
+            raise ValueError(f"max_stalls must be >= 1, got {self.max_stalls}.")
+        if self.max_workers is not None and self.max_workers < 1:
+            raise ValueError(
+                f"max_workers must be >= 1, got {self.max_workers}."
+            )
+
+    def replace(self, **kwargs: object) -> CuttingPlaneLRConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)
