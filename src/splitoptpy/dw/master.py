@@ -7,16 +7,16 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.sparse as sp
 
-from pypolp.config import SolverConfig
-from pypolp.dw.record import ProposalPQ
-from pypolp.functions import generate_convex_names
-from pypolp.optim import (
+from splitoptpy.config import SolverConfig
+from splitoptpy.dw.record import ProposalPQ
+from splitoptpy.functions import generate_convex_names
+from splitoptpy.optim import (
     Solution,
     SolverBackend,
     SolveStatus,
     create_solver_from_parts,
 )
-from pypolp.problem_class import DWProblem
+from splitoptpy.problem_class import DWProblem
 
 
 @dataclass(frozen=True, slots=True)

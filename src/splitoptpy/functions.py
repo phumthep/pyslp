@@ -1,4 +1,4 @@
-"""General utility functions for pypolp."""
+"""General utility functions for SplitOptPy."""
 
 from __future__ import annotations
 
@@ -8,12 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from pypolp.config import get_project_root
-
-
-def get_pypolp_dir() -> Path:
-    """Returns the root directory of the pypolp repository."""
-    return get_project_root()
+from splitoptpy.config import get_project_root
 
 
 def get_temp_dir() -> Path:

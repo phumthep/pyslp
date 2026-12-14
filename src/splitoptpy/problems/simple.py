@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from pypolp.problem_class import LinearProgram
+from splitoptpy.problem_class import LinearProgram
 
 
 def problem_01() -> LinearProgram:

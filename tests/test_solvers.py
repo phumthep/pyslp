@@ -6,17 +6,17 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from pypolp.config import SolverConfig
-from pypolp.optim import (
+from splitoptpy.config import SolverConfig
+from splitoptpy.optim import (
     HighsBackend,
     Proposal,
     SolveStatus,
     create_solver,
 )
-from pypolp.problem_class import LinearProgram
-from pypolp.problems.dantzig_wolfe import problem_01 as dw_problem_01
-from pypolp.problems.simple import infeasible_problem, unbounded_problem
-from pypolp.problems.simple import problem_02 as simple_02
+from splitoptpy.problem_class import LinearProgram
+from splitoptpy.problems.dantzig_wolfe import problem_01 as dw_problem_01
+from splitoptpy.problems.simple import infeasible_problem, unbounded_problem
+from splitoptpy.problems.simple import problem_02 as simple_02
 
 
 def test_highs_optimal_primal_and_duals() -> None:

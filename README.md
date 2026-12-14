@@ -1,6 +1,6 @@
-# Decomposition Methods for Large-Scale Optimization (`pypolp`)
+# SplitOptPy
 
-This Python package provides clean, fast implementations of decomposition methods for large-scale block-diagonal linear and mixed-integer programs, designed for computational researchers comparing algorithms.
+Splitting and decomposition methods for large-scale optimization in Python, designed for computational researchers comparing algorithms across linear, mixed-integer, and structured optimization problems.
 
 ## Key Features
 
@@ -15,8 +15,8 @@ This Python package provides clean, fast implementations of decomposition method
 ## Installation (with `uv`)
 
 ```bash
-git clone https://github.com/<your-username>/pyslp.git
-cd pyslp
+git clone https://github.com/<your-username>/SplitOptPy.git
+cd SplitOptPy
 uv sync
 ```
 
@@ -30,8 +30,8 @@ uv sync --extra viz     # Optional matplotlib / mplcursors plotting tools
 ## Quick Start
 
 ```python
-from pypolp import DWConfig, DantzigWolfe, SolverConfig
-from pypolp.problems.dantzig_wolfe import problem_01
+from splitoptpy import DantzigWolfe, DWConfig, SolverConfig
+from splitoptpy.problems.dantzig_wolfe import problem_01
 
 lp, dw_problem = problem_01()
 

@@ -1,10 +1,10 @@
-"""Tests for pypolp configuration dataclasses."""
+"""Tests for SplitOptPy configuration dataclasses."""
 
 from __future__ import annotations
 
 import pytest
 
-from pypolp.config import DWConfig, SolverConfig
+from splitoptpy.config import DWConfig, SolverConfig
 
 
 def test_solver_config_defaults_and_replace() -> None:

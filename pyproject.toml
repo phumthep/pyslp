@@ -3,12 +3,17 @@ requires = ["setuptools>=68.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cisl-pypolp"
+name = "splitoptpy"
 version = "2.0.0"
-description = "A meta-solver for decomposition methods in large-scale optimization."
+description = "Splitting and decomposition methods for large-scale optimization."
 readme = "README.md"
 authors = [{ name = "Phumthep Bunnak", email = "pb585@cornell.edu" }]
-keywords = ["dantzig-wolfe", "optimization", "decomposition", "linear-programming"]
+keywords = [
+    "dantzig-wolfe",
+    "decomposition",
+    "optimization",
+    "splitting",
+]
 requires-python = ">=3.11"
 dependencies = [
     "highspy>=1.8.0",
@@ -63,4 +68,4 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["pypolp"]
+known-first-party = ["splitoptpy"]

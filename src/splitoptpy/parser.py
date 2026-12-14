@@ -10,8 +10,8 @@ import highspy as hp
 import numpy as np
 import scipy.sparse as sp
 
-from pypolp.config import SolverBackendName
-from pypolp.problem_class import DWProblem, LinearProgram
+from splitoptpy.config import SolverBackendName
+from splitoptpy.problem_class import DWProblem, LinearProgram
 
 _BLOCK_HEADER_RE = re.compile(r"^BLOCK\s+(\d+)$")
 

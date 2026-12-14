@@ -5,8 +5,13 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 
-from pypolp.problem_class import BlockData, DWProblem, LinearProgram, MasterData
-from pypolp.problems.functions import build_dw_pair
+from splitoptpy.problem_class import (
+    BlockData,
+    DWProblem,
+    LinearProgram,
+    MasterData,
+)
+from splitoptpy.problems.functions import build_dw_pair
 
 
 def problem_01() -> tuple[LinearProgram, DWProblem]:

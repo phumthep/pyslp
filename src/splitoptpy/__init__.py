@@ -1,8 +1,8 @@
-"""pypolp: Decomposition methods for large-scale optimization."""
+"""SplitOptPy: Splitting and decomposition for large-scale optimization."""
 
-from pypolp.config import DWConfig, SolverConfig
-from pypolp.dw import DantzigWolfe, DWResult
-from pypolp.optim import (
+from splitoptpy.config import DWConfig, SolverConfig
+from splitoptpy.dw import DantzigWolfe, DWResult
+from splitoptpy.optim import (
     GurobiBackend,
     HighsBackend,
     Proposal,
@@ -11,8 +11,8 @@ from pypolp.optim import (
     SolveStatus,
     create_solver,
 )
-from pypolp.parser import parse_dec, parse_mps, parse_mps_dec
-from pypolp.problem_class import (
+from splitoptpy.parser import parse_dec, parse_mps, parse_mps_dec
+from splitoptpy.problem_class import (
     BlockData,
     DWProblem,
     LinearProgram,

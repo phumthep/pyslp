@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
-from pypolp.problem_class import DWProblem, LinearProgram
+from splitoptpy.problem_class import DWProblem, LinearProgram
 
 
 def build_default_dataframes(

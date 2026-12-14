@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pypolp import DantzigWolfe, DWConfig, SolverConfig, create_solver
-from pypolp.problems.dantzig_wolfe import problem_02
+from splitoptpy import DantzigWolfe, DWConfig, SolverConfig, create_solver
+from splitoptpy.problems.dantzig_wolfe import problem_02
 
 
 def main() -> None:

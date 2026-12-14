@@ -6,9 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from pypolp.config import SolverConfig
-from pypolp.optim import Solution, SolverBackend, create_solver_from_parts
-from pypolp.problem_class import BlockData, DWProblem
+from splitoptpy.config import SolverConfig
+from splitoptpy.optim import Solution, SolverBackend, create_solver_from_parts
+from splitoptpy.problem_class import BlockData, DWProblem
 
 
 class Subproblem:

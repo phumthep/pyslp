@@ -8,12 +8,12 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from pypolp.config import DWConfig
-from pypolp.dw.master import MasterProblem
-from pypolp.dw.record import DWRecord
-from pypolp.dw.subproblems import Subproblems
-from pypolp.optim import Proposal, Solution, SolveStatus
-from pypolp.problem_class import DWProblem
+from splitoptpy.config import DWConfig
+from splitoptpy.dw.master import MasterProblem
+from splitoptpy.dw.record import DWRecord
+from splitoptpy.dw.subproblems import Subproblems
+from splitoptpy.optim import Proposal, Solution, SolveStatus
+from splitoptpy.problem_class import DWProblem
 
 
 @dataclass(slots=True)

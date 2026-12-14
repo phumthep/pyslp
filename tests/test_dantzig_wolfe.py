@@ -8,7 +8,7 @@ import highspy as hp
 import numpy as np
 import pytest
 
-from pypolp import (
+from splitoptpy import (
     DantzigWolfe,
     DWConfig,
     DWProblem,
@@ -18,7 +18,7 @@ from pypolp import (
     create_solver,
     parse_mps_dec,
 )
-from pypolp.problems.dantzig_wolfe import (
+from splitoptpy.problems.dantzig_wolfe import (
     generate_random_block_lp,
     problem_01,
     problem_02,

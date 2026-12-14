@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from pypolp.optim import Proposal
+from splitoptpy.optim import Proposal
 
 
 @dataclass(slots=True)

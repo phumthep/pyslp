@@ -9,14 +9,14 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from pypolp.parser import parse_dec, parse_mps, parse_mps_dec
-from pypolp.problem_class import DWProblem, LinearProgram, infer_col_blocks
-from pypolp.problems.dantzig_wolfe import (
+from splitoptpy.parser import parse_dec, parse_mps, parse_mps_dec
+from splitoptpy.problem_class import DWProblem, LinearProgram, infer_col_blocks
+from splitoptpy.problems.dantzig_wolfe import (
     generate_random_block_lp,
     problem_01,
     problem_02,
 )
-from pypolp.problems.functions import build_default_dataframes
+from splitoptpy.problems.functions import build_default_dataframes
 
 
 def _write_lp_to_mps(lp: LinearProgram, path: Path) -> None:

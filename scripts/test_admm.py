@@ -22,8 +22,8 @@ import gurobipy as gp
 import numpy as np
 import pandas as pd
 
-from pypolp.problem_class import DWProblem
-from pypolp.parser import parse_mps_with_orders, parse_mps, get_dataframe_orders
+from splitoptpy.problem_class import DWProblem
+from splitoptpy.parser import parse_mps_with_orders, parse_mps, get_dataframe_orders
 
 
 def form_x_model(

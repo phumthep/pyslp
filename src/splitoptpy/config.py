@@ -1,4 +1,4 @@
-"""Typed configuration dataclasses for solvers and Dantzig-Wolfe."""
+﻿"""Typed configuration dataclasses for solvers and Dantzig-Wolfe."""
 
 from __future__ import annotations
 

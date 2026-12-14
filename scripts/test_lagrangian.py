@@ -2,7 +2,7 @@ from gurobipy import GRB
 import gurobipy as gp
 import numpy as np
 
-from pypolp.functions import get_temp_dir
+from splitoptpy.functions import get_temp_dir
 
 '''
 From Decomposition Techniques Example 5.1

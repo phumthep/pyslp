@@ -14,8 +14,8 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from pypolp.config import SolverConfig
-from pypolp.problem_class import (
+from splitoptpy.config import SolverConfig
+from splitoptpy.problem_class import (
     LinearProgram,
     normalize_senses,
     normalize_vtypes,

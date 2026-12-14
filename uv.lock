@@ -14,56 +14,6 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "cisl-pypolp"
-version = "2.0.0"
-source = { editable = "." }
-dependencies = [
-    { name = "highspy" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pandas" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-
-[package.optional-dependencies]
-gurobi = [
-    { name = "gurobipy" },
-]
-pyomo = [
-    { name = "pyomo" },
-]
-viz = [
-    { name = "matplotlib" },
-    { name = "mplcursors" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "gurobipy", marker = "extra == 'gurobi'", specifier = ">=11.0.0" },
-    { name = "highspy", specifier = ">=1.8.0" },
-    { name = "matplotlib", marker = "extra == 'viz'", specifier = ">=3.9.0" },
-    { name = "mplcursors", marker = "extra == 'viz'", specifier = ">=0.5.3" },
-    { name = "numpy", specifier = ">=2.0.0" },
-    { name = "pandas", specifier = ">=2.2.0" },
-    { name = "pyomo", marker = "extra == 'pyomo'", specifier = ">=6.7.0" },
-    { name = "scipy", specifier = ">=1.13.0" },
-]
-provides-extras = ["gurobi", "viz", "pyomo"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "ruff", specifier = ">=0.8.0" },
-]
-
-[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1276,6 +1226,56 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/cf/d9/135be205d9de8783193aff9cc3bf483a03a38e4b29432c954e8cb66ac14e/scipy-1.18.1-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:179ce34a8d0fe273d8883ba59e17e052247d08973dfcb743ca52bb1cce2d60b0", size = 37521946, upload-time = "2026-08-21T23:28:35.245Z" },
     { url = "https://files.pythonhosted.org/packages/5c/a2/5b7d5270621ab7cfa3f7766067bf95dc360b5efb6394694e8143b4156e2b/scipy-1.18.1-cp315-cp315t-win_amd64.whl", hash = "sha256:5632e3ae3d09197c446310cd5187de63e28448ce22f0f67b2b93d97503c0c230", size = 37408295, upload-time = "2026-08-21T23:28:40.724Z" },
     { url = "https://files.pythonhosted.org/packages/63/ad/741c19fcb66755ff953daf9243af8480e4bf3d7fbe57583c178c7d2b6b51/scipy-1.18.1-cp315-cp315t-win_arm64.whl", hash = "sha256:eda632a7981f69730d6281f451db9c1c370993a2c0d7ddb43e2a809a2862b83a", size = 25319710, upload-time = "2026-08-21T23:28:45.713Z" },
+]
+
+[[package]]
+name = "splitoptpy"
+version = "2.0.0"
+source = { editable = "." }
+dependencies = [
+    { name = "highspy" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pandas" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+
+[package.optional-dependencies]
+gurobi = [
+    { name = "gurobipy" },
+]
+pyomo = [
+    { name = "pyomo" },
+]
+viz = [
+    { name = "matplotlib" },
+    { name = "mplcursors" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "gurobipy", marker = "extra == 'gurobi'", specifier = ">=11.0.0" },
+    { name = "highspy", specifier = ">=1.8.0" },
+    { name = "matplotlib", marker = "extra == 'viz'", specifier = ">=3.9.0" },
+    { name = "mplcursors", marker = "extra == 'viz'", specifier = ">=0.5.3" },
+    { name = "numpy", specifier = ">=2.0.0" },
+    { name = "pandas", specifier = ">=2.2.0" },
+    { name = "pyomo", marker = "extra == 'pyomo'", specifier = ">=6.7.0" },
+    { name = "scipy", specifier = ">=1.13.0" },
+]
+provides-extras = ["gurobi", "viz", "pyomo"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.0.0" },
+    { name = "ruff", specifier = ">=0.8.0" },
 ]
 
 [[package]]
