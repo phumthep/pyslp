@@ -1,266 +1,1171 @@
-from __future__ import annotations
-from dataclasses import dataclass
+"""Vectorized solver backends (HiGHS and Gurobi) for LP and MILP models."""
 
-import gurobipy as gp
-from gurobipy import GRB
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+import time
+from typing import Any
+
+import highspy as hp
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 
-from pypolp.config import (
-    get_gp_warmstart,
-    get_gp_mipgap,
-    get_gp_record,
-    get_gp_verbose,
-    get_dw_verbose
-    )
-from pypolp.problem_class import OptProblem
-
+from pypolp.config import SolverConfig
+from pypolp.problem_class import (
+    LinearProgram,
+    normalize_senses,
+    normalize_vtypes,
+)
 
 
-# Suppress messages when setting params
-gp.setParam('OutputFlag', False)
+class SolveStatus(StrEnum):
+    """Canonical optimization termination status across solver backends."""
 
+    OPTIMAL = "optimal"
+    INFEASIBLE = "infeasible"
+    UNBOUNDED = "unbounded"
+    TIME_LIMIT = "time_limit"
+    OTHER = "other"
 
 
 @dataclass(slots=True)
 class Solution:
-    ''' Class containing info on the solution of an optimization problem.
-    '''
-    X: list
-    objval: float
-    is_ray: bool
-    
-    def __eq__(self, other):
-        return (
-            (self.X == other.X).all()
-            and (self.objval == other.objval) 
-            and (self.is_ray == other.is_ray)
-            )
- 
+    """Result returned by a single LP/MILP solve.
+
+    Attributes:
+        status: Canonical termination status.
+        x: Primal optimal vector (when ``OPTIMAL``) or extreme ray (when
+            ``UNBOUNDED``), or ``None`` otherwise.
+        objval: Objective value (including ``obj_offset``) when ``OPTIMAL``,
+            or ``None`` otherwise.
+        is_ray: True when ``x`` represents an unbounded primal ray.
+        runtime: Wall-clock solve duration in seconds.
+        itercount: Solver simplex/barrier iteration count.
+    """
+
+    status: SolveStatus
+    x: np.ndarray | None
+    objval: float | None
+    is_ray: bool = False
+    runtime: float = 0.0
+    itercount: int = 0
+
 
 @dataclass(slots=True)
-class Proposal(Solution):
-    ''' A Solution class with information on block_id and the DW iteration.
-    '''
+class Proposal:
+    """Subproblem extreme point or ray tagged with block and iteration IDs.
+
+    Attributes:
+        x: Subproblem primal solution or extreme ray vector.
+        objval: Subproblem objective value (``None`` for an extreme ray).
+        is_ray: True if ``x`` is an extreme ray.
+        dw_iter: Dantzig-Wolfe iteration at which this proposal was generated.
+        block_id: Zero-based subproblem block index.
+    """
+
+    x: np.ndarray
+    objval: float | None
+    is_ray: bool
     dw_iter: int
     block_id: int
-    
-    def __eq__(self, other):
-        return (
-            (self.X == other.X).all()
-            and (self.is_ray == other.is_ray)
-            )
-    
+
     @classmethod
     def from_solution(
-            cls,
-            solution: Solution, 
-            dw_iter: int, 
-            block_id: int
-            )-> Proposal:
-        return Proposal(
-            X = solution.X,
-            objval = solution.objval,
-            is_ray = solution.is_ray,
-            dw_iter = dw_iter,
-            block_id = block_id)
+        cls,
+        solution: Solution,
+        dw_iter: int,
+        block_id: int,
+    ) -> Proposal:
+        """Creates a Proposal from a subproblem Solution.
+
+        Args:
+            solution: Optimal or unbounded Solution from a subproblem solve.
+            dw_iter: Current Dantzig-Wolfe iteration index.
+            block_id: Subproblem block index.
+
+        Returns:
+            A Proposal instance.
+
+        Raises:
+            ValueError: If ``solution.x`` is None.
+        """
+        if solution.x is None:
+            raise ValueError(
+                f"Cannot build Proposal for block {block_id} at iter "
+                f"{dw_iter}: solution status is {solution.status.value}."
+            )
+        return cls(
+            x=solution.x,
+            objval=solution.objval,
+            is_ray=solution.is_ray,
+            dw_iter=dw_iter,
+            block_id=block_id,
+        )
 
 
-class GurobipyOptimizer:
-    ''' Class that wraps around gurobipy model.
-    '''
+def _senses_rhs_to_row_bounds(
+    senses: np.ndarray,
+    rhs: np.ndarray,
+    inf_val: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Converts canonical sense codes and RHS values to (row_lower, row_upper).
+
+    Args:
+        senses: 1D array of canonical sense codes ('L', 'G', 'E').
+        rhs: 1D float64 array of right-hand side values.
+        inf_val: Solver infinity sentinel.
+
+    Returns:
+        Tuple ``(row_lower, row_upper)`` of float64 arrays.
+    """
+    m = len(rhs)
+    row_lower = np.full(m, -inf_val, dtype=np.float64)
+    row_upper = np.full(m, inf_val, dtype=np.float64)
+
+    is_le = senses == "L"
+    is_ge = senses == "G"
+    is_eq = senses == "E"
+
+    row_upper[is_le] = rhs[is_le]
+    row_lower[is_ge] = rhs[is_ge]
+    row_lower[is_eq] = rhs[is_eq]
+    row_upper[is_eq] = rhs[is_eq]
+    return row_lower, row_upper
+
+
+class SolverBackend(ABC):
+    """Abstract base class for vectorized LP/MILP solver backends."""
+
+    def __init__(self, config: SolverConfig | None = None) -> None:
+        """Initializes shared solver state and configuration."""
+        self.config: SolverConfig = (
+            config if config is not None else SolverConfig()
+        )
+        self.status: SolveStatus = SolveStatus.OTHER
+        self.objval: float | None = None
+        self.runtime: float = 0.0
+        self.itercount: int = 0
+        self._obj_offset: float = 0.0
+        self._var_names: list[str] = []
+        self._farkas_duals: np.ndarray | None = None
+
+    @property
+    def num_vars(self) -> int:
+        """Current number of decision variables in the model."""
+        return len(self._var_names)
+
+    @property
+    @abstractmethod
+    def num_constrs(self) -> int:
+        """Current number of linear constraints in the model."""
+
+    @property
+    def var_names(self) -> tuple[str, ...]:
+        """Current variable names in column order."""
+        return tuple(self._var_names)
+
+    @abstractmethod
+    def optimize(self) -> Solution:
+        """Solves the current optimization model and returns a Solution."""
+
+    @abstractmethod
+    def get_duals(self) -> np.ndarray:
+        """Returns optimal duals or canonical Farkas ray.
+
+        For infeasible models, returns a Farkas dual ray ``f`` satisfying
+        ``f^T A >= 0`` and ``f^T b < 0``.
+
+        Returns:
+            1D float64 array of length ``num_constrs``.
+
+        Raises:
+            RuntimeError: If neither optimal duals nor a Farkas ray exist.
+        """
+
+    @abstractmethod
+    def get_primal(self) -> np.ndarray:
+        """Returns the current primal variable values as a 1D float64 array."""
+
+    def get_primal_df(self) -> pd.DataFrame:
+        """Returns primal variable names and values as a DataFrame."""
+        return pd.DataFrame(
+            {"variable": self._var_names, "value": self.get_primal()}
+        )
+
+    @abstractmethod
+    def set_objective(self, coeffs: np.ndarray) -> None:
+        """Replaces all linear objective coefficients in a single batch call.
+
+        Args:
+            coeffs: 1D float64 array of length ``num_vars``.
+        """
+
+    @abstractmethod
+    def add_column(
+        self,
+        obj: float,
+        row_indices: np.ndarray,
+        row_values: np.ndarray,
+        lb: float = 0.0,
+        ub: float = np.inf,
+        vtype: str = "C",
+        name: str = "",
+    ) -> int:
+        """Appends a single sparse column to the model.
+
+        Args:
+            obj: Objective coefficient for the new variable.
+            row_indices: 1D int32 array of constraint row indices with nonzeros.
+            row_values: 1D float64 array of matching nonzero coefficients.
+            lb: Variable lower bound.
+            ub: Variable upper bound.
+            vtype: Canonical variable type ('C', 'B', or 'I').
+            name: Optional variable name.
+
+        Returns:
+            Zero-based column index of the newly added variable.
+        """
+
+    @abstractmethod
+    def set_var_types(
+        self,
+        col_indices: np.ndarray,
+        vtypes: Sequence[str],
+    ) -> None:
+        """Updates variable integrality types in batch.
+
+        Args:
+            col_indices: 1D int32 array of column indices to update.
+            vtypes: Sequence of canonical variable types ('C', 'B', 'I').
+        """
+
+    @abstractmethod
+    def fix_vars(
+        self,
+        col_indices: np.ndarray,
+        values: np.ndarray,
+    ) -> None:
+        """Fixes selected variables by setting both lower and upper bounds.
+
+        Args:
+            col_indices: 1D int32 array of column indices to fix.
+            values: 1D float64 array of fixed values.
+        """
+
+    @abstractmethod
+    def relax(self) -> None:
+        """Relaxes all integer/binary variables to continuous in-place."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Releases native solver memory."""
+
+    def __enter__(self) -> SolverBackend:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+class HighsBackend(SolverBackend):
+    """HiGHS LP/MILP backend using vectorized highspy C++ bindings."""
+
     def __init__(
-            self,
-            model: gp.Model,
-            warmstart: bool,
-            mipgap: float,
-            verbose: bool,
-            to_record: bool,
-            to_relax: bool,
-            ):
-        self.status_map = {2: 'optimal', 3: 'infeasible', 5:'unbounded', 9:'time_limit'}
-        self.model: gp.Model = model
-        
-        # Default to Gurobi parameters in user_config.ini
-        if warmstart is None:
-            self.model.setParam('LPWarmStart', get_gp_warmstart())
-        else:
-            self.model.setParam('LPWarmStart', warmstart)
-            
-        if mipgap is None:
-            self.model.setParam('mipgap', get_gp_mipgap())
-        else:
-            self.model.setParam('mipgap', mipgap)
-        
-        if verbose is None:
-            self.model.setParam('outputflag', get_gp_verbose())
-        else:
-            self.model.setParam('outputflag', verbose)
-            
-        # If want to record gurobi statistics
-        if to_record is None:
-            self.to_record = get_gp_record()
-        else:
-            self.to_record = to_record
-            
-        # Relax the problem to linear program
-        if to_relax and get_dw_verbose():
-            print(f'DW Solve: Relax {self.model.modelname} to a linear program.')
-            self.model.relax()
-            
-        # Need to compute additional information when a model is 
-        # infeasible to get the Farkas ray
-        self.model.setParam('infunbdinfo', 1)
-        
-        self.status: str = None
-        self.farkas_duals: np.array = None
+        self,
+        highs: hp.Highs,
+        num_constrs: int,
+        var_names: Sequence[str],
+        config: SolverConfig | None = None,
+        obj_offset: float = 0.0,
+    ) -> None:
+        """Initializes the HiGHS backend wrapper around a loaded model."""
+        super().__init__(config=config)
+        self._highs = highs
+        self._num_constrs = int(num_constrs)
+        self._var_names = list(var_names)
+        self._obj_offset = float(obj_offset)
+        self._has_solved = False
+        self._col_indices = np.arange(len(self._var_names), dtype=np.int32)
+        self._apply_config()
 
-        self.objval: float = None
-        self.runtime: float = None # in seconds
-        self.itercount: int = None
-        
-        
-    def __repr__(self):
-        return f'GurobipyOptimizer(model={self.model})'
-        
+    def _apply_config(self) -> None:
+        """Applies SolverConfig options to the underlying Highs instance."""
+        self._highs.setOptionValue("output_flag", bool(self.config.verbose))
+        self._highs.setOptionValue("mip_rel_gap", float(self.config.mipgap))
+        if self.config.timelimit is not None:
+            self._highs.setOptionValue(
+                "time_limit", float(self.config.timelimit)
+            )
+        if self.config.threads is not None:
+            self._highs.setOptionValue("threads", int(self.config.threads))
+
+    @classmethod
+    def from_parts(
+        cls,
+        c: np.ndarray,
+        A: sp.csc_matrix,
+        rhs: np.ndarray,
+        senses: np.ndarray,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        vtypes: np.ndarray,
+        var_names: Sequence[str],
+        constr_names: Sequence[str],
+        config: SolverConfig | None = None,
+        relax: bool = False,
+        obj_offset: float = 0.0,
+        name: str = "model",
+    ) -> HighsBackend:
+        """Builds a HighsBackend directly from sparse CSC arrays.
+
+        Args:
+            c: 1D objective vector, shape ``(n,)``.
+            A: Sparse CSC matrix, shape ``(m, n)``.
+            rhs: 1D RHS vector, shape ``(m,)``.
+            senses: 1D canonical sense codes, shape ``(m,)``.
+            lb: 1D lower bounds, shape ``(n,)``.
+            ub: 1D upper bounds, shape ``(n,)``.
+            vtypes: 1D canonical variable types, shape ``(n,)``.
+            var_names: Sequence of ``n`` variable names.
+            constr_names: Sequence of ``m`` constraint names.
+            config: Optional ``SolverConfig``.
+            relax: If True, relax all integer/binary variables to continuous.
+            obj_offset: Constant objective offset.
+            name: Model name.
+
+        Returns:
+            Initialized ``HighsBackend``.
+        """
+        a_csc = sp.csc_matrix(A, dtype=np.float64)
+        a_csc.sort_indices()
+        m, n = a_csc.shape
+
+        senses_norm = normalize_senses(senses)
+        vtypes_norm = normalize_vtypes(vtypes)
+        row_lower, row_upper = _senses_rhs_to_row_bounds(
+            senses_norm, np.asarray(rhs, dtype=np.float64), hp.kHighsInf
+        )
+
+        col_lb = np.asarray(lb, dtype=np.float64).copy()
+        col_ub = np.asarray(ub, dtype=np.float64).copy()
+        if not relax:
+            is_bin = vtypes_norm == "B"
+            col_lb[is_bin] = np.maximum(col_lb[is_bin], 0.0)
+            col_ub[is_bin] = np.minimum(col_ub[is_bin], 1.0)
+
+        col_lb = np.where(np.isfinite(col_lb), col_lb, -hp.kHighsInf)
+        col_ub = np.where(np.isfinite(col_ub), col_ub, hp.kHighsInf)
+
+        highs = hp.Highs()
+        highs.setOptionValue("output_flag", False)
+
+        hlp = hp.HighsLp()
+        hlp.model_name_ = name
+        hlp.num_col_ = n
+        hlp.num_row_ = m
+        hlp.sense_ = hp.ObjSense.kMinimize
+        hlp.offset_ = 0.0
+        hlp.col_cost_ = np.asarray(c, dtype=np.float64)
+        hlp.col_lower_ = col_lb
+        hlp.col_upper_ = col_ub
+        hlp.row_lower_ = row_lower
+        hlp.row_upper_ = row_upper
+        hlp.a_matrix_.format_ = hp.MatrixFormat.kColwise
+        hlp.a_matrix_.start_ = a_csc.indptr.astype(np.int32)
+        hlp.a_matrix_.index_ = a_csc.indices.astype(np.int32)
+        hlp.a_matrix_.value_ = a_csc.data
+        if n > 0:
+            hlp.col_names_ = list(var_names)
+        if m > 0:
+            hlp.row_names_ = list(constr_names)
+
+        if not relax and n > 0 and np.any(vtypes_norm != "C"):
+            hlp.integrality_ = [
+                hp.HighsVarType.kContinuous
+                if vt == "C"
+                else hp.HighsVarType.kInteger
+                for vt in vtypes_norm
+            ]
+
+        status = highs.passModel(hlp)
+        if status == hp.HighsStatus.kError:
+            highs.clearModel()
+            raise RuntimeError(f"HiGHS failed to load model {name!r}.")
+
+        return cls(
+            highs=highs,
+            num_constrs=m,
+            var_names=var_names,
+            config=config,
+            obj_offset=obj_offset,
+        )
+
+    @classmethod
+    def from_linear_program(
+        cls,
+        lp: LinearProgram,
+        config: SolverConfig | None = None,
+        relax: bool = False,
+    ) -> HighsBackend:
+        """Builds a HighsBackend from a sparse LinearProgram."""
+        return cls.from_parts(
+            c=lp.c,
+            A=lp.A,
+            rhs=lp.rhs,
+            senses=lp.senses,
+            lb=lp.lb,
+            ub=lp.ub,
+            vtypes=lp.vtypes,
+            var_names=lp.var_names,
+            constr_names=lp.constr_names,
+            config=config,
+            relax=relax,
+            obj_offset=lp.obj_offset,
+            name=lp.name,
+        )
+
+    @property
+    def num_constrs(self) -> int:
+        """Current number of linear constraints."""
+        return self._num_constrs
+
+    def _run_without_presolve(self) -> hp.HighsModelStatus:
+        """Re-solves with presolve disabled to obtain exact status and rays."""
+        self._highs.setOptionValue("presolve", "off")
+        try:
+            self._highs.clearSolver()
+            self._highs.run()
+            return self._highs.getModelStatus()
+        finally:
+            self._highs.setOptionValue("presolve", "on")
 
     def optimize(self) -> Solution:
-        self.model.optimize()
-        
-        # Store the Gurobi status code
-        status: int = self.model.Status
-        
-        self.status = self.status_map.get(status)
+        """Solves the model and returns a canonical Solution."""
+        if self._has_solved and not self.config.warmstart:
+            self._highs.clearSolver()
 
-        if self.to_record:
-            self.objval = self.model.objval
-            self.runtime = self.model.runtime
-            self.itercount = int(self.model.itercount)
+        t0 = time.perf_counter()
+        self._highs.run()
+        model_status = self._highs.getModelStatus()
 
-        
-        if self.status == 'optimal':
-            return Solution(
-                X = np.array(self.model.x), 
-                objval = self.model.objval, 
-                is_ray = False
-                )
-        elif self.status == 'infeasible':
-            self.farkas_duals = np.array(self.model.farkasdual)
-            return None
-        elif self.status == 'unbounded':
-            # Returns an extreme ray
-            return Solution(
-                X = np.array(self.model.UnbdRay), 
-                objval = None, 
-                is_ray = True
-                )
-        elif self.status == 'time_limit':
-            return Solution(
-                X = None,
-                objval = None,
-                is_ray = None
-                )
-        else:
-            raise RuntimeError(
-                '\nOptimization terminates with status ' + str(status))
-        
+        # Resolve ambiguous presolve status or missing rays by re-running
+        # simplex directly without presolve.
+        if model_status == hp.HighsModelStatus.kUnboundedOrInfeasible:
+            model_status = self._run_without_presolve()
 
-    def get_duals(self) -> np.array:
-        if self.status == 'optimal':
-            duals = np.array([constr.pi for constr in self.model.getConstrs()])
-        else:
-            duals = self.farkas_duals
-        return duals
-    
-    
-    def get_X(self) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                'variable': self.model.getAttr('varname'),
-                'value': self.model.getAttr('X')}
+        self._farkas_duals = None
+
+        if model_status == hp.HighsModelStatus.kOptimal:
+            elapsed = time.perf_counter() - t0
+            self._has_solved = True
+            sol = self._highs.getSolution()
+            info = self._highs.getInfo()
+            x = np.asarray(sol.col_value, dtype=np.float64).copy()
+            objval = float(info.objective_function_value) + self._obj_offset
+            iters = int(info.simplex_iteration_count)
+
+            self.status = SolveStatus.OPTIMAL
+            self.objval = objval
+            self.runtime = elapsed
+            self.itercount = iters
+            return Solution(
+                status=SolveStatus.OPTIMAL,
+                x=x,
+                objval=objval,
+                is_ray=False,
+                runtime=elapsed,
+                itercount=iters,
             )
 
+        if model_status == hp.HighsModelStatus.kInfeasible:
+            _, has_ray, ray = self._highs.getDualRay()
+            if not has_ray:
+                model_status = self._run_without_presolve()
+                _, has_ray, ray = self._highs.getDualRay()
 
-    @classmethod
-    def create(
-            cls,
-            opt_problem: OptProblem,
-            warmstart: bool = None,
-            mipgap: float = None,
-            verbose: bool = None,
-            to_record: bool = None,
-            to_relax: bool = None
-            ) -> GurobipyOptimizer:
-        return cls(
-            model = cls.get_gp_model_from_opt_problem(opt_problem),
-            warmstart = warmstart,
-            mipgap = mipgap,
-            verbose = verbose,
-            to_record = to_record,
-            to_relax = to_relax
+            elapsed = time.perf_counter() - t0
+            self._has_solved = True
+            info = self._highs.getInfo()
+            iters = int(info.simplex_iteration_count)
+
+            self.status = SolveStatus.INFEASIBLE
+            self.objval = None
+            self.runtime = elapsed
+            self.itercount = iters
+            if has_ray:
+                # Negate HiGHS dual ray (y^T A <= 0, y^T b > 0) into canonical
+                # Farkas form (f^T A >= 0, f^T b < 0) matching Gurobi.
+                self._farkas_duals = -np.asarray(ray, dtype=np.float64).copy()
+
+            return Solution(
+                status=SolveStatus.INFEASIBLE,
+                x=None,
+                objval=None,
+                is_ray=False,
+                runtime=elapsed,
+                itercount=iters,
             )
-    
-    
-    @classmethod
-    def from_file(
-            cls, 
-            filename: str, 
-            warmstart: bool = None,
-            mipgap: float = None,
-            verbose: bool = None,
-            to_record: bool = None,
-            to_relax: bool = None
-            ) -> GurobipyOptimizer:
-        ''' Create a GurobipyOptimizer from a file instead of
-        getting from dataframes.
-        '''
-        return cls(
-            model = gp.read(filename),
-            warmstart = warmstart,
-            mipgap = mipgap,
-            verbose = verbose,
-            to_record = to_record,
-            to_relax = to_relax
+
+        if model_status == hp.HighsModelStatus.kUnbounded:
+            _, has_ray, ray = self._highs.getPrimalRay()
+            if not has_ray:
+                model_status = self._run_without_presolve()
+                _, has_ray, ray = self._highs.getPrimalRay()
+
+            elapsed = time.perf_counter() - t0
+            self._has_solved = True
+            info = self._highs.getInfo()
+            iters = int(info.simplex_iteration_count)
+
+            if not has_ray:
+                raise RuntimeError(
+                    "HiGHS reported UNBOUNDED but did not return a primal ray."
+                )
+
+            self.status = SolveStatus.UNBOUNDED
+            self.objval = None
+            self.runtime = elapsed
+            self.itercount = iters
+            return Solution(
+                status=SolveStatus.UNBOUNDED,
+                x=np.asarray(ray, dtype=np.float64).copy(),
+                objval=None,
+                is_ray=True,
+                runtime=elapsed,
+                itercount=iters,
             )
-    
+
+        elapsed = time.perf_counter() - t0
+        self._has_solved = True
+        info = self._highs.getInfo()
+        iters = int(info.simplex_iteration_count)
+        self.runtime = elapsed
+        self.itercount = iters
+        self.objval = None
+
+        if model_status == hp.HighsModelStatus.kTimeLimit:
+            self.status = SolveStatus.TIME_LIMIT
+            return Solution(
+                status=SolveStatus.TIME_LIMIT,
+                x=None,
+                objval=None,
+                is_ray=False,
+                runtime=elapsed,
+                itercount=iters,
+            )
+
+        self.status = SolveStatus.OTHER
+        raise RuntimeError(
+            f"HiGHS terminated with unexpected status: "
+            f"{self._highs.modelStatusToString(model_status)}"
+        )
+
+    def get_duals(self) -> np.ndarray:
+        """Returns optimal duals or canonical Farkas dual ray."""
+        if self.status == SolveStatus.OPTIMAL:
+            return np.asarray(
+                self._highs.getSolution().row_dual, dtype=np.float64
+            ).copy()
+        if (
+            self.status == SolveStatus.INFEASIBLE
+            and self._farkas_duals is not None
+        ):
+            return self._farkas_duals.copy()
+        raise RuntimeError(
+            f"Dual values unavailable for solver status {self.status.value!r}."
+        )
+
+    def get_primal(self) -> np.ndarray:
+        """Returns primal variable values from the latest solve."""
+        return np.asarray(
+            self._highs.getSolution().col_value, dtype=np.float64
+        ).copy()
+
+    def set_objective(self, coeffs: np.ndarray) -> None:
+        """Replaces all linear objective coefficients in one C++ call."""
+        arr = np.asarray(coeffs, dtype=np.float64).reshape(-1)
+        n = self.num_vars
+        if arr.shape != (n,):
+            raise ValueError(
+                f"Objective coefficient length {len(arr)} != num_vars {n}."
+            )
+        if n > 0:
+            if self._col_indices.size != n:
+                self._col_indices = np.arange(n, dtype=np.int32)
+            status = self._highs.changeColsCost(n, self._col_indices, arr)
+            if status == hp.HighsStatus.kError:
+                raise RuntimeError("HiGHS failed to update objective costs.")
+
+    def add_column(
+        self,
+        obj: float,
+        row_indices: np.ndarray,
+        row_values: np.ndarray,
+        lb: float = 0.0,
+        ub: float = np.inf,
+        vtype: str = "C",
+        name: str = "",
+    ) -> int:
+        """Appends a sparse column to the HiGHS model."""
+        idx = np.asarray(row_indices, dtype=np.int32).reshape(-1)
+        vals = np.asarray(row_values, dtype=np.float64).reshape(-1)
+        if idx.shape != vals.shape:
+            raise ValueError("row_indices and row_values must match in length.")
+
+        vt = normalize_vtypes([vtype])[0]
+        if vt == "B":
+            lb = max(lb, 0.0)
+            ub = min(ub, 1.0)
+        lo = float(lb) if np.isfinite(lb) else -hp.kHighsInf
+        hi = float(ub) if np.isfinite(ub) else hp.kHighsInf
+
+        col_idx = self.num_vars
+        status = self._highs.addCol(
+            float(obj), lo, hi, int(idx.size), idx, vals
+        )
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError(f"HiGHS failed to add column {name!r}.")
+
+        if vt in ("B", "I"):
+            self._highs.changeColIntegrality(col_idx, hp.HighsVarType.kInteger)
+
+        col_name = name if name else f"var_{col_idx}"
+        self._var_names.append(col_name)
+        return col_idx
+
+    def set_var_types(
+        self,
+        col_indices: np.ndarray,
+        vtypes: Sequence[str],
+    ) -> None:
+        """Updates variable integrality types in batch."""
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        if idx.size == 0:
+            return
+        vtypes_norm = normalize_vtypes(vtypes)
+        if vtypes_norm.shape != idx.shape:
+            raise ValueError("col_indices and vtypes must have equal length.")
+
+        highs_types = [
+            hp.HighsVarType.kContinuous
+            if vt == "C"
+            else hp.HighsVarType.kInteger
+            for vt in vtypes_norm
+        ]
+        status = self._highs.changeColsIntegrality(
+            int(idx.size), idx, highs_types
+        )
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError("HiGHS failed to update variable types.")
+
+        bin_mask = vtypes_norm == "B"
+        if np.any(bin_mask):
+            bin_idx = idx[bin_mask]
+            self._highs.changeColsBounds(
+                int(bin_idx.size),
+                bin_idx,
+                np.zeros(bin_idx.size, dtype=np.float64),
+                np.ones(bin_idx.size, dtype=np.float64),
+            )
+
+    def fix_vars(
+        self,
+        col_indices: np.ndarray,
+        values: np.ndarray,
+    ) -> None:
+        """Fixes selected variables to specified values in batch."""
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        vals = np.asarray(values, dtype=np.float64).reshape(-1)
+        if idx.shape != vals.shape:
+            raise ValueError("col_indices and values must have equal length.")
+        if idx.size == 0:
+            return
+        status = self._highs.changeColsBounds(int(idx.size), idx, vals, vals)
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError("HiGHS failed to fix variable bounds.")
+
+    def relax(self) -> None:
+        """Relaxes all integer/binary variables to continuous in-place."""
+        n = self.num_vars
+        if n == 0:
+            return
+        all_idx = np.arange(n, dtype=np.int32)
+        self._highs.changeColsIntegrality(
+            n, all_idx, [hp.HighsVarType.kContinuous] * n
+        )
+
+    def close(self) -> None:
+        """Releases native HiGHS model memory."""
+        self._highs.clearModel()
+
+
+class GurobiBackend(SolverBackend):
+    """Gurobi LP/MILP backend with cached handles and batch C-API calls.
+
+    Requires ``gurobipy`` (install via ``uv sync --extra gurobi``).
+    """
+
+    def __init__(
+        self,
+        env: Any,
+        model: Any,
+        var_names: Sequence[str],
+        config: SolverConfig | None = None,
+        obj_offset: float = 0.0,
+    ) -> None:
+        """Initializes the Gurobi backend wrapper with cached API handles."""
+        super().__init__(config=config)
+        self._env = env
+        self._model = model
+        self._var_names = list(var_names)
+        self._obj_offset = float(obj_offset)
+        self._vars: list[Any] = list(self._model.getVars())
+        self._constrs: list[Any] = list(self._model.getConstrs())
+        self._apply_config()
+
+    def _apply_config(self) -> None:
+        """Applies SolverConfig parameters to the Gurobi model."""
+        self._model.setParam("OutputFlag", int(self.config.verbose))
+        self._model.setParam("LPWarmStart", int(self.config.warmstart))
+        self._model.setParam("MIPGap", float(self.config.mipgap))
+        self._model.setParam("InfUnbdInfo", 1)
+        if self.config.timelimit is not None:
+            self._model.setParam("TimeLimit", float(self.config.timelimit))
+        if self.config.threads is not None:
+            self._model.setParam("Threads", int(self.config.threads))
 
     @staticmethod
-    def get_gp_model_from_dataframes(
-            obj_coeffs: pd.DataFrame,
-            A: pd.DataFrame,
-            rhs: pd.DataFrame,
-            inequalities: pd.DataFrame,
-            var_info: pd.DataFrame,
-            model_name: str = None
-            ) -> gp.Model:
-        ''' Create a gurobipy model from a set of five dataframes.
-        '''
-        model = gp.Model(f'{model_name}')
-        # Define variables
-        model_vars = model.addMVar(
-            shape = var_info.shape[0], 
-            name = var_info.index
+    def _import_gurobipy() -> Any:
+        try:
+            import gurobipy as gp
+        except ImportError as exc:
+            raise ImportError(
+                "gurobipy is required for backend='gurobi'. "
+                "Install it with `uv sync --extra gurobi` or use "
+                "backend='highs'."
+            ) from exc
+        return gp
+
+    @classmethod
+    def from_parts(
+        cls,
+        c: np.ndarray,
+        A: sp.csc_matrix,
+        rhs: np.ndarray,
+        senses: np.ndarray,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        vtypes: np.ndarray,
+        var_names: Sequence[str],
+        constr_names: Sequence[str],
+        config: SolverConfig | None = None,
+        relax: bool = False,
+        obj_offset: float = 0.0,
+        name: str = "model",
+    ) -> GurobiBackend:
+        """Builds a GurobiBackend directly from sparse CSC arrays."""
+        gp = cls._import_gurobipy()
+        cfg = config if config is not None else SolverConfig(backend="gurobi")
+
+        a_csc = sp.csc_matrix(A, dtype=np.float64)
+        m, n = a_csc.shape
+        senses_norm = normalize_senses(senses)
+        vtypes_norm = normalize_vtypes(vtypes)
+
+        sense_map = {
+            "L": gp.GRB.LESS_EQUAL,
+            "G": gp.GRB.GREATER_EQUAL,
+            "E": gp.GRB.EQUAL,
+        }
+        vtype_map = {
+            "C": gp.GRB.CONTINUOUS,
+            "B": gp.GRB.BINARY,
+            "I": gp.GRB.INTEGER,
+        }
+
+        env = gp.Env(empty=True)
+        env.setParam("OutputFlag", int(cfg.verbose))
+        env.start()
+
+        try:
+            model = gp.Model(name, env=env)
+            rhs_arr = np.asarray(rhs, dtype=np.float64)
+            gp_senses = np.array([sense_map[s] for s in senses_norm])
+
+            if n > 0:
+                gp_vtypes = (
+                    np.full(n, gp.GRB.CONTINUOUS)
+                    if relax
+                    else np.array([vtype_map[v] for v in vtypes_norm])
+                )
+                mvar = model.addMVar(
+                    shape=n,
+                    lb=np.asarray(lb, dtype=np.float64),
+                    ub=np.asarray(ub, dtype=np.float64),
+                    obj=np.asarray(c, dtype=np.float64),
+                    vtype=gp_vtypes,
+                    name=list(var_names),
+                )
+                model.ModelSense = gp.GRB.MINIMIZE
+                if m > 0:
+                    model.addMConstr(
+                        a_csc,
+                        mvar,
+                        gp_senses,
+                        rhs_arr,
+                        name=list(constr_names),
+                    )
+            else:
+                model.ModelSense = gp.GRB.MINIMIZE
+                for cname, sense, b_val in zip(
+                    constr_names, gp_senses, rhs_arr, strict=True
+                ):
+                    model.addLConstr(
+                        gp.LinExpr(), sense, float(b_val), name=str(cname)
+                    )
+
+            model.update()
+        except Exception:
+            env.dispose()
+            raise
+
+        return cls(
+            env=env,
+            model=model,
+            var_names=var_names,
+            config=cfg,
+            obj_offset=obj_offset,
+        )
+
+    @classmethod
+    def from_linear_program(
+        cls,
+        lp: LinearProgram,
+        config: SolverConfig | None = None,
+        relax: bool = False,
+    ) -> GurobiBackend:
+        """Builds a GurobiBackend from a sparse LinearProgram."""
+        return cls.from_parts(
+            c=lp.c,
+            A=lp.A,
+            rhs=lp.rhs,
+            senses=lp.senses,
+            lb=lp.lb,
+            ub=lp.ub,
+            vtypes=lp.vtypes,
+            var_names=lp.var_names,
+            constr_names=lp.constr_names,
+            config=config,
+            relax=relax,
+            obj_offset=lp.obj_offset,
+            name=lp.name,
+        )
+
+    @property
+    def num_constrs(self) -> int:
+        """Current number of linear constraints."""
+        return len(self._constrs)
+
+    def optimize(self) -> Solution:
+        """Solves the Gurobi model and returns a canonical Solution."""
+        gp = self._import_gurobipy()
+        t0 = time.perf_counter()
+        self._model.optimize()
+        elapsed = time.perf_counter() - t0
+
+        g_status = self._model.Status
+        self._farkas_duals = None
+        self.runtime = elapsed
+        self.itercount = int(self._model.IterCount)
+
+        if g_status == gp.GRB.OPTIMAL:
+            x = np.asarray(
+                self._model.getAttr("X", self._vars), dtype=np.float64
             )
-        model_vars.setAttr('lb', var_info.lower.values)
-        model_vars.setAttr('ub', var_info.upper.values)
-        model_vars.setAttr('vtype', var_info.type.values)
-        # Define the objective value
-        model.setObjective(
-            expr = obj_coeffs.values.T @ model_vars,
-            sense = GRB.MINIMIZE)
-        # Add constraints
-        model_constrs = model.addMConstr(
-            A.values, model_vars, inequalities['value'].values, rhs.values.reshape(-1)
+            objval = float(self._model.ObjVal) + self._obj_offset
+            self.status = SolveStatus.OPTIMAL
+            self.objval = objval
+            return Solution(
+                status=SolveStatus.OPTIMAL,
+                x=x,
+                objval=objval,
+                is_ray=False,
+                runtime=elapsed,
+                itercount=self.itercount,
             )
-        model_constrs.setAttr('constrname', A.index)
-        model.update()
-        return model
-    
-    
-    @staticmethod
-    def get_gp_model_from_opt_problem(opt_problem: OptProblem) -> gp.Model:
-        ''' Create a gurobipy model from OptProblem class.
-        '''
-        return GurobipyOptimizer.get_gp_model_from_dataframes(
-            *opt_problem.get_dataframes()
+
+        if g_status == gp.GRB.INFEASIBLE:
+            self.status = SolveStatus.INFEASIBLE
+            self.objval = None
+            self._farkas_duals = np.asarray(
+                self._model.getAttr("FarkasDual", self._constrs),
+                dtype=np.float64,
             )
+            return Solution(
+                status=SolveStatus.INFEASIBLE,
+                x=None,
+                objval=None,
+                is_ray=False,
+                runtime=elapsed,
+                itercount=self.itercount,
+            )
+
+        if g_status == gp.GRB.UNBOUNDED:
+            self.status = SolveStatus.UNBOUNDED
+            self.objval = None
+            ray = np.asarray(
+                self._model.getAttr("UnbdRay", self._vars), dtype=np.float64
+            )
+            return Solution(
+                status=SolveStatus.UNBOUNDED,
+                x=ray,
+                objval=None,
+                is_ray=True,
+                runtime=elapsed,
+                itercount=self.itercount,
+            )
+
+        if g_status == gp.GRB.TIME_LIMIT:
+            self.status = SolveStatus.TIME_LIMIT
+            self.objval = None
+            return Solution(
+                status=SolveStatus.TIME_LIMIT,
+                x=None,
+                objval=None,
+                is_ray=False,
+                runtime=elapsed,
+                itercount=self.itercount,
+            )
+
+        self.status = SolveStatus.OTHER
+        self.objval = None
+        raise RuntimeError(
+            f"Gurobi terminated with unexpected status code {g_status}."
+        )
+
+    def get_duals(self) -> np.ndarray:
+        """Returns optimal duals or canonical Farkas dual ray in one batch."""
+        if self.status == SolveStatus.OPTIMAL:
+            return np.asarray(
+                self._model.getAttr("Pi", self._constrs), dtype=np.float64
+            )
+        if (
+            self.status == SolveStatus.INFEASIBLE
+            and self._farkas_duals is not None
+        ):
+            return self._farkas_duals.copy()
+        raise RuntimeError(
+            f"Dual values unavailable for solver status {self.status.value!r}."
+        )
+
+    def get_primal(self) -> np.ndarray:
+        """Returns primal variable values in one batch C-API call."""
+        return np.asarray(
+            self._model.getAttr("X", self._vars), dtype=np.float64
+        )
+
+    def set_objective(self, coeffs: np.ndarray) -> None:
+        """Replaces all linear objective coefficients without LinExpr build."""
+        arr = np.asarray(coeffs, dtype=np.float64).reshape(-1)
+        if arr.shape != (self.num_vars,):
+            raise ValueError(
+                f"Objective coefficient length {len(arr)} != "
+                f"num_vars {self.num_vars}."
+            )
+        if self._vars:
+            self._model.setAttr("Obj", self._vars, arr)
+
+    def add_column(
+        self,
+        obj: float,
+        row_indices: np.ndarray,
+        row_values: np.ndarray,
+        lb: float = 0.0,
+        ub: float = np.inf,
+        vtype: str = "C",
+        name: str = "",
+    ) -> int:
+        """Appends a sparse column using cached Gurobi constraint handles."""
+        gp = self._import_gurobipy()
+        idx = np.asarray(row_indices, dtype=np.int32).reshape(-1)
+        vals = np.asarray(row_values, dtype=np.float64).reshape(-1)
+        if idx.shape != vals.shape:
+            raise ValueError("row_indices and row_values must match in length.")
+
+        vt = normalize_vtypes([vtype])[0]
+        vtype_map = {
+            "C": gp.GRB.CONTINUOUS,
+            "B": gp.GRB.BINARY,
+            "I": gp.GRB.INTEGER,
+        }
+        col_constrs = [self._constrs[int(i)] for i in idx]
+        col = gp.Column(vals.tolist(), col_constrs)
+
+        col_idx = self.num_vars
+        col_name = name if name else f"var_{col_idx}"
+        gp_var = self._model.addVar(
+            lb=float(lb),
+            ub=float(ub),
+            obj=float(obj),
+            vtype=vtype_map[vt],
+            name=col_name,
+            column=col,
+        )
+        self._vars.append(gp_var)
+        self._var_names.append(col_name)
+        return col_idx
+
+    def set_var_types(
+        self,
+        col_indices: np.ndarray,
+        vtypes: Sequence[str],
+    ) -> None:
+        """Updates variable integrality types in batch."""
+        gp = self._import_gurobipy()
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        if idx.size == 0:
+            return
+        vtypes_norm = normalize_vtypes(vtypes)
+        vtype_map = {
+            "C": gp.GRB.CONTINUOUS,
+            "B": gp.GRB.BINARY,
+            "I": gp.GRB.INTEGER,
+        }
+        target_vars = [self._vars[int(i)] for i in idx]
+        gp_types = [vtype_map[vt] for vt in vtypes_norm]
+        self._model.setAttr("VType", target_vars, gp_types)
+
+    def fix_vars(
+        self,
+        col_indices: np.ndarray,
+        values: np.ndarray,
+    ) -> None:
+        """Fixes selected variables to specified values in batch."""
+        idx = np.asarray(col_indices, dtype=np.int32).reshape(-1)
+        vals = np.asarray(values, dtype=np.float64).reshape(-1)
+        if idx.size == 0:
+            return
+        target_vars = [self._vars[int(i)] for i in idx]
+        self._model.setAttr("LB", target_vars, vals)
+        self._model.setAttr("UB", target_vars, vals)
+
+    def relax(self) -> None:
+        """Relaxes integer/binary variables to continuous in-place."""
+        gp = self._import_gurobipy()
+        if not self._vars:
+            return
+        self._model.setAttr(
+            "VType", self._vars, [gp.GRB.CONTINUOUS] * len(self._vars)
+        )
+
+    def close(self) -> None:
+        """Disposes the Gurobi model and its dedicated environment."""
+        self._model.dispose()
+        self._env.dispose()
+
+
+def create_solver_from_parts(
+    c: np.ndarray,
+    A: sp.csc_matrix,
+    rhs: np.ndarray,
+    senses: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    vtypes: np.ndarray,
+    var_names: Sequence[str],
+    constr_names: Sequence[str],
+    config: SolverConfig | None = None,
+    relax: bool = False,
+    obj_offset: float = 0.0,
+    name: str = "model",
+) -> SolverBackend:
+    """Instantiates the configured solver backend from sparse model arrays.
+
+    Args:
+        c: 1D objective vector.
+        A: Sparse CSC constraint matrix.
+        rhs: 1D right-hand side vector.
+        senses: 1D canonical sense codes.
+        lb: 1D lower bounds.
+        ub: 1D upper bounds.
+        vtypes: 1D canonical variable types.
+        var_names: Variable names.
+        constr_names: Constraint names.
+        config: Optional ``SolverConfig`` selecting the backend and options.
+        relax: Whether to relax integrality constraints.
+        obj_offset: Constant objective offset.
+        name: Model name.
+
+    Returns:
+        A ``HighsBackend`` or ``GurobiBackend`` instance.
+    """
+    cfg = config if config is not None else SolverConfig()
+    if cfg.backend == "highs":
+        return HighsBackend.from_parts(
+            c=c,
+            A=A,
+            rhs=rhs,
+            senses=senses,
+            lb=lb,
+            ub=ub,
+            vtypes=vtypes,
+            var_names=var_names,
+            constr_names=constr_names,
+            config=cfg,
+            relax=relax,
+            obj_offset=obj_offset,
+            name=name,
+        )
+    if cfg.backend == "gurobi":
+        return GurobiBackend.from_parts(
+            c=c,
+            A=A,
+            rhs=rhs,
+            senses=senses,
+            lb=lb,
+            ub=ub,
+            vtypes=vtypes,
+            var_names=var_names,
+            constr_names=constr_names,
+            config=cfg,
+            relax=relax,
+            obj_offset=obj_offset,
+            name=name,
+        )
+    raise ValueError(f"Unsupported backend: {cfg.backend!r}")
+
+
+def create_solver(
+    lp: LinearProgram,
+    config: SolverConfig | None = None,
+    relax: bool = False,
+) -> SolverBackend:
+    """Instantiates the configured solver backend from a LinearProgram.
+
+    Args:
+        lp: Sparse ``LinearProgram`` to load.
+        config: Optional ``SolverConfig`` (defaults to HiGHS).
+        relax: Whether to relax integer/binary variables to continuous.
+
+    Returns:
+        A ``SolverBackend`` ready to solve ``lp``.
+    """
+    return create_solver_from_parts(
+        c=lp.c,
+        A=lp.A,
+        rhs=lp.rhs,
+        senses=lp.senses,
+        lb=lp.lb,
+        ub=lp.ub,
+        vtypes=lp.vtypes,
+        var_names=lp.var_names,
+        constr_names=lp.constr_names,
+        config=config,
+        relax=relax,
+        obj_offset=lp.obj_offset,
+        name=lp.name,
+    )
