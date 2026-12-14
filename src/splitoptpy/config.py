@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Literal
 
 SolverBackendName = Literal["highs", "gurobi"]
+DWMasterMethod = Literal["simplex", "bundle"]
 LRStepRule = Literal["polyak", "diminishing", "normalized", "adam"]
 
 _VALID_BACKENDS: frozenset[str] = frozenset({"highs", "gurobi"})
+_VALID_DW_MASTER_METHODS: frozenset[str] = frozenset({"simplex", "bundle"})
 _VALID_STEP_RULES: frozenset[str] = frozenset(
     {"polyak", "diminishing", "normalized", "adam"}
 )
@@ -81,7 +83,25 @@ class DWConfig:
         relax_subproblems: Whether to relax integrality constraints in
             subproblems.
         stabilization_alpha: Wentges dual smoothing factor in [0, 1). A value
-            of 0.0 disables dual stabilization.
+            of 0.0 disables dual stabilization (used when
+            ``master_method="simplex"``).
+        master_method: Master-problem algorithm: ``"simplex"`` (standard
+            two-phase primal RMP LP with optional Wentges dual smoothing) or
+            ``"bundle"`` (single-phase Kiwiel proximal bundle dual QP paired
+            with the primal RMP LP).
+        bundle_init_weight: Initial quadratic proximal penalty ``u_0 > 0``
+            for ``master_method="bundle"``.
+        bundle_min_weight: Lower bound ``u_min > 0`` on the proximal penalty.
+        bundle_max_weight: Upper bound ``u_max >= bundle_min_weight`` on the
+            proximal penalty.
+        bundle_serious_tol: Serious-step sufficient-ascent parameter
+            ``m_L`` in ``(0, 0.5)`` for the proximal bundle test.
+        bundle_reduce_tol: Weight-reduction threshold ``m_R`` in
+            ``(bundle_serious_tol, 1)`` for quadratic interpolation updates.
+        bundle_min_increase: Minimum predicted model ascent below which a
+            primal-feasible bundle solve terminates (>= 0).
+        bundle_max_stalls: Consecutive non-progressing bundle iterations
+            allowed before terminating cleanly (>= 1).
         parallel_subproblems: Whether to solve independent subproblems
             concurrently using a thread pool.
         max_workers: Optional worker thread cap when parallel_subproblems is
@@ -99,6 +119,14 @@ class DWConfig:
     recover_integer: bool = False
     relax_subproblems: bool = False
     stabilization_alpha: float = 0.0
+    master_method: DWMasterMethod = "simplex"
+    bundle_init_weight: float = 0.1
+    bundle_min_weight: float = 1e-4
+    bundle_max_weight: float = 1e4
+    bundle_serious_tol: float = 0.1
+    bundle_reduce_tol: float = 0.5
+    bundle_min_increase: float = 1e-6
+    bundle_max_stalls: int = 30
     parallel_subproblems: bool = False
     max_workers: int | None = None
     verbose: bool = False
@@ -126,6 +154,44 @@ class DWConfig:
             raise ValueError(
                 "stabilization_alpha must be in [0.0, 1.0), "
                 f"got {self.stabilization_alpha}."
+            )
+        if self.master_method not in _VALID_DW_MASTER_METHODS:
+            raise ValueError(
+                f"Unsupported master_method {self.master_method!r}. "
+                f"Expected one of {sorted(_VALID_DW_MASTER_METHODS)}."
+            )
+        if self.bundle_init_weight <= 0.0:
+            raise ValueError(
+                "bundle_init_weight must be > 0, "
+                f"got {self.bundle_init_weight}."
+            )
+        if self.bundle_min_weight <= 0.0:
+            raise ValueError(
+                f"bundle_min_weight must be > 0, got {self.bundle_min_weight}."
+            )
+        if self.bundle_max_weight < self.bundle_min_weight:
+            raise ValueError(
+                f"bundle_max_weight ({self.bundle_max_weight}) must be >= "
+                f"bundle_min_weight ({self.bundle_min_weight})."
+            )
+        if not (0.0 < self.bundle_serious_tol < 0.5):
+            raise ValueError(
+                "bundle_serious_tol must be in (0, 0.5), "
+                f"got {self.bundle_serious_tol}."
+            )
+        if not (self.bundle_serious_tol < self.bundle_reduce_tol < 1.0):
+            raise ValueError(
+                "bundle_reduce_tol must be in (bundle_serious_tol, 1), "
+                f"got {self.bundle_reduce_tol}."
+            )
+        if self.bundle_min_increase < 0.0:
+            raise ValueError(
+                "bundle_min_increase must be >= 0, "
+                f"got {self.bundle_min_increase}."
+            )
+        if self.bundle_max_stalls < 1:
+            raise ValueError(
+                f"bundle_max_stalls must be >= 1, got {self.bundle_max_stalls}."
             )
         if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(

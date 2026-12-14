@@ -17,6 +17,7 @@ src/splitoptpy/
 ├── dw/
 │   ├── record.py        # ProposalPQ and O(1) DWRecord
 │   ├── master.py        # Restricted Master Problem (MasterProblem, BetaColumn)
+│   ├── bundle.py        # ProximalBundleMaster (Kiwiel dual QP master)
 │   ├── subproblems.py   # Pricing subproblems with sparse updates & threading
 │   └── dw.py            # DantzigWolfe coordinator and DWResult
 ├── lr/

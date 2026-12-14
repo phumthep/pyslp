@@ -10,7 +10,7 @@ This document tracks the algorithmic enhancements added to `splitoptpy` across L
 | :--- | :--- | :---: |
 | **Milestone 1** | Certified MIP dual bounds (`Solution.dual_bound`), integer MOV relaxation/restoration in DW, serious-step Wentges stabilization with stabilized dual bounds, and `improve_patience` | **Implemented** |
 | **Milestone 2** | Multi-cut $\ell_\infty$ Trust-Region Cutting-Plane master for Lagrangian Relaxation (Linderoth & Wright 2003 trust-region management) | **Implemented** |
-| **Milestone 3** | Proximal Bundle Dual QP master for Dantzig-Wolfe (Kiwiel-style adaptive proximal stabilization) | Planned |
+| **Milestone 3** | Proximal Bundle Dual QP master for Dantzig-Wolfe (Kiwiel-style adaptive proximal stabilization) | **Implemented** |
 | **Milestone 4** | Column pool management (aging, reduced-cost fixing, inactive-pool pricing) and active primal repair / re-pricing rounding heuristics | Planned |
 | **Milestone 5** | Original-space Branch-and-Price tree search with parent column reuse | Planned |
 
@@ -91,5 +91,33 @@ Implemented `CuttingPlaneLR`, `CuttingPlaneLRResult`, and `CuttingPlaneLRConfig`
 - **Coupled 12×8 Binary Knapsack MILP (`4` coupling rows, `4` threads):** Converges to the exact Lagrangian dual optimum (`-1,647.3490`, `0.00000%` dual outer-approximation gap, `0.21%` from monolithic MIP optimum) in **7 iterations / 0.42 s** (vs. `25` iterations / `1.19 s` to `-1,651.70` for first-order LR, and `4.23 s` for monolithic HiGHS).
 - **PowNet Laos LP (`144` coupling rows, `3,024` pure-MOV rows):** Reaches the exact optimum (`408,467.6773`, `0.00000%` error) in **137 iterations / 2.28 s** (vs. `2.21%` gap for `LR Adam` and `25.70%` gap for `LR Polyak+CFM`).
 - **Large pure-MOV network subproblems (e.g., PowNet Cambodia):** When a single MOV subproblem contains thousands of network variables and constraints, outer-approximating $L_{\text{mov}}(\mu)$ via cutting planes requires many cuts; keeping MOVs directly inside the master LP/QP (as in Dantzig-Wolfe / Milestone 3's Proximal Bundle DW master) is better suited for that regime.
+
+---
+
+## Milestone 3: Proximal Bundle Dual QP Master for Dantzig-Wolfe
+
+### 1. Motivation
+
+Standard simplex-based Dantzig-Wolfe column generation requires a separate Phase I (artificial variables or Farkas rays) and can suffer from dual oscillation ("yo-yo" behavior) across extreme vertices of the dual polyhedron. Solving the **dual** of the Restricted Master Problem with a quadratic proximal term $\frac{u_k}{2} \|\pi - \hat{\pi}^k\|_2^2$ (Kiwiel, 1990) stabilizes dual iterates directly and keeps the dual problem bounded from iteration 1—eliminating Phase I altogether.
+
+### 2. Implementation (`src/splitoptpy/dw/bundle.py`, `src/splitoptpy/dw/dw.py`, `src/splitoptpy/config.py`)
+
+- **Configuration (`DWConfig`):** Added `master_method: Literal["simplex", "bundle"] = "simplex"` along with proximal bundle parameters (`bundle_init_weight`, `bundle_min_weight`, `bundle_max_weight`, `bundle_serious_tol`, `bundle_reduce_tol`, `bundle_min_increase`, `bundle_max_stalls`).
+- **Simultaneous Primal RMP + Dual QP (`ProximalBundleMaster`):**
+  - Solves the minimization QP:
+    $$\min_{\alpha, \pi, z} \; -\sum_{s=0}^{K-1} \alpha_s + c_\pi^\top \pi + c_z^\top z + \frac{u_k}{2} \|\pi - \hat{\pi}^k\|_2^2$$
+    subject to extreme-point cuts ($\alpha_s + (q_s^r)^\top \pi \le p_s^r$), extreme-ray cuts ($(q_s^r)^\top \pi \le p_s^r$), and exact MOV dual constraints.
+  - **Exact MOV Dual Embedding:** Handles all five master-only variable bound configurations at `fit()` time—eliminating fixed MOVs directly into the objective, representing free/one-sided MOVs with zero extra variables, and representing finite-box MOVs ($-\infty < l_k < u_k < +\infty$) with a single shifted auxiliary slack $z_k \ge 0$ (`a_k^T pi - z_k <= c_k`, cost $+(u_k - l_k) z_k$).
+  - **Purely Diagonal PSD Hessian:** Uses `SolverBackend.set_hessian` (HiGHS QP / Gurobi QP) with diagonal $u_k$ on $\pi$ and $0$ on $\alpha, z$, plus a wide finite box centered on $\hat{\pi}^k$ so active-set QP solvers stay well-posed on free duals.
+  - **Kiwiel Adaptive Weight Management:** Performs serious/null step tests using certified MIP dual bounds (`Solution.dual_bound`), quadratic-interpolation weight reduction on strong serious steps, null-step weight increases on large linearization error, and stall-triggered weight relaxation.
+  - **Single-Phase Flow with Farkas Infeasibility Verification:** Runs without a separate Phase I while keeping the primal `MasterProblem` synchronized for primal reconstruction and integer recovery. If the primal RMP remains infeasible when bundle pricing stalls or reaches the dual cap, a single Farkas pricing check either injects feasibility-improving proposals or certifies global primal infeasibility.
+
+### 3. Practical Guidance
+
+- **Best fit:** Multi-block MILPs and structured LPs with small-to-moderate coupling dimensions (tens to hundreds of coupling constraints), where avoiding Phase I and dampening dual oscillation reduces expensive MILP pricing calls (e.g., on the 12×8 coupled binary knapsack MILP, `master_method="bundle"` reaches `-1,647.3490` at `0.0000%` gap in **7 iterations / 0.37 s**).
+- **Solver scaling note:** HiGHS uses an active-set QP solver (`quass`) whose per-iteration cost grows faster than simplex LP when thousands of box-bounded MOV dual slacks are present; for very high-dimensional continuous LP masters with thousands of MOVs, `master_method="simplex"` with Wentges smoothing (or `master=SolverConfig(backend="gurobi")` for barrier QP) is typically faster.
+
+
+
 
 

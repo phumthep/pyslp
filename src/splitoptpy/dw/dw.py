@@ -10,6 +10,7 @@ import pandas as pd
 import scipy.sparse as sp
 
 from splitoptpy.config import DWConfig
+from splitoptpy.dw.bundle import ProximalBundleMaster
 from splitoptpy.dw.master import MasterProblem
 from splitoptpy.dw.record import DWRecord
 from splitoptpy.dw.subproblems import Subproblems
@@ -76,6 +77,7 @@ class DantzigWolfe:
         self.config: DWConfig = config if config is not None else DWConfig()
 
         self.master_problem: MasterProblem | None = None
+        self.bundle_master: ProximalBundleMaster | None = None
         self.subproblems: Subproblems | None = None
         self.record: DWRecord | None = None
 
@@ -128,6 +130,11 @@ class DantzigWolfe:
         self.master_problem = MasterProblem.from_dw_problem(
             dw_problem, config=self.config.master
         )
+        self.bundle_master = (
+            ProximalBundleMaster.from_dw_problem(dw_problem, config=self.config)
+            if self.config.master_method == "bundle"
+            else None
+        )
         self.subproblems = Subproblems.from_dw_problem(
             dw_problem,
             config=self.config.subproblem,
@@ -147,6 +154,8 @@ class DantzigWolfe:
             print("\n==== DW ITER 0 (Initial Subproblem Proposals) ====")
 
         init_solutions = self.subproblems.solve_initial()
+        init_all_bounded = True
+        init_subp_db = 0.0
         for subp, sol in zip(
             self.subproblems.items, init_solutions, strict=True
         ):
@@ -160,6 +169,30 @@ class DantzigWolfe:
             )
             obj_coeff, q_master = subp.project_to_master(proposal.x)
             self.record.add_proposal(proposal, obj_coeff, q_master, force=True)
+
+            block_db = (
+                sol.dual_bound if sol.dual_bound is not None else sol.objval
+            )
+            if sol.is_ray or block_db is None or not np.isfinite(block_db):
+                init_all_bounded = False
+            else:
+                init_subp_db += float(block_db)
+
+        # Seed initial dual bound L(0) for the proximal bundle master.
+        if self.bundle_master is not None and init_all_bounded:
+            zeros_pi = np.zeros(dw_problem.master_size, dtype=np.float64)
+            init_lb = self._compute_dual_bound(
+                used_exact_duals=False,
+                total_objval=0.0,
+                pricing_lambdas=zeros_pi,
+                alphas_exact=np.zeros(
+                    dw_problem.n_subproblems, dtype=np.float64
+                ),
+                total_subp_dual_bound=init_subp_db,
+            )
+            if init_lb is not None and np.isfinite(init_lb):
+                self.bundle_master.best_dual = init_lb
+                self.bundle_master.prev_dual = init_lb
 
         return self
 
@@ -369,8 +402,340 @@ class DantzigWolfe:
             total_subp_dual_bound if (phase == 2 and all_bounded) else None
         )
 
+    def _stage_bundle_solutions(
+        self,
+        dw_iter: int,
+        solutions: list[Solution],
+        trial_lambdas: np.ndarray,
+        trial_alphas: np.ndarray,
+        center_pi: np.ndarray,
+    ) -> tuple[int, float | None, float | None]:
+        """Evaluates bundle-priced subproblem solutions and stages new cuts.
+
+        Adds any proposal whose dual cut is violated at ``(trial_alphas,
+        trial_lambdas)`` (or any unbounded ray with negative reduced cost) and
+        accumulates both the certified subproblem dual bound sum and the
+        cut-evaluation sum at ``center_pi`` needed for Kiwiel linearization
+        error.
+
+        Returns:
+            Tuple ``(num_added, total_subp_dual_bound, center_cut_sum)``.
+        """
+        _, subproblems, record = self._require_fitted()
+        rc_tol = self.config.rc_tol
+        num_added = 0
+        total_subp_db = 0.0
+        center_cut_sum = 0.0
+        all_bounded = True
+
+        for subp, sol in zip(subproblems.items, solutions, strict=True):
+            if sol.status == SolveStatus.INFEASIBLE:
+                raise ValueError(
+                    f"Subproblem {subp.block_id} is infeasible; original "
+                    "problem is infeasible."
+                )
+
+            block_db = (
+                sol.dual_bound if sol.dual_bound is not None else sol.objval
+            )
+            if sol.is_ray or block_db is None or not np.isfinite(block_db):
+                all_bounded = False
+            else:
+                total_subp_db += float(block_db)
+
+            if sol.x is None:
+                all_bounded = False
+                continue
+
+            obj_coeff, q_master = subp.project_to_master(sol.x)
+
+            if sol.is_ray:
+                all_bounded = False
+                # Dual ray cut: q^T pi <= p is violated when q^T pi > p + tol.
+                ray_rc = obj_coeff - float(trial_lambdas @ q_master)
+                if ray_rc < -rc_tol:
+                    prop = Proposal.from_solution(sol, dw_iter, subp.block_id)
+                    if record.add_proposal(prop, obj_coeff, q_master):
+                        num_added += 1
+            else:
+                center_cut_sum += obj_coeff - float(center_pi @ q_master)
+                # Dual point cut: alpha_s + q^T pi <= p is violated when
+                # p - q^T pi - alpha_s < -rc_tol.
+                rc = (
+                    obj_coeff
+                    - float(trial_lambdas @ q_master)
+                    - float(trial_alphas[subp.block_id])
+                )
+                if rc < -rc_tol:
+                    prop = Proposal.from_solution(sol, dw_iter, subp.block_id)
+                    if record.add_proposal(prop, obj_coeff, q_master):
+                        num_added += 1
+
+        if all_bounded:
+            return num_added, total_subp_db, center_cut_sum
+        return num_added, None, None
+
+    def _solve_bundle(self) -> DWResult:
+        """Executes single-phase Dantzig-Wolfe with Proximal Bundle Dual QP."""
+        master, subproblems, record = self._require_fitted()
+        assert self.bundle_master is not None
+        assert self._dw_problem is not None
+        bundle = self.bundle_master
+        cfg = self.config
+
+        prev_objval: float | None = None
+        rmp_gap = np.inf
+        incre_improve = np.inf
+        stall_count = 0
+        final_status = SolveStatus.OPTIMAL
+        self.phase = 1
+
+        # Stage initial iteration-0 proposals into both dual QP and primal RMP.
+        if record.pending_pqs:
+            bundle.add_cuts(record.pending_pqs)
+            master.add_columns(record.pending_pqs)
+
+        for dw_iter in range(1, cfg.max_iter + 1):
+            self.dw_iter = dw_iter
+            if cfg.verbose:
+                print(
+                    f"\n==== DW BUNDLE ITER {dw_iter} "
+                    f"(u={bundle.weight:.4g}) ===="
+                )
+
+            # Step 1: Solve primal RMP LP to obtain primal objective/incumbent.
+            master_sol = master.solve()
+            if master_sol.status == SolveStatus.TIME_LIMIT:
+                final_status = SolveStatus.TIME_LIMIT
+                break
+
+            primal_feasible = master_sol.status == SolveStatus.OPTIMAL
+            if primal_feasible:
+                self.phase = 2
+                assert master.objval is not None
+                total_objval = master.objval + self._obj_offset
+                record.add_primal_objval(total_objval)
+
+                if prev_objval is not None:
+                    denom = max(abs(total_objval), 1e-10)
+                    incre_improve = (
+                        abs(total_objval - prev_objval) / denom * 100.0
+                    )
+                    if (
+                        cfg.improve_tol >= 0.0
+                        and incre_improve <= cfg.improve_tol
+                    ):
+                        stall_count += 1
+                        if stall_count >= cfg.improve_patience:
+                            if cfg.verbose:
+                                print(
+                                    "Terminate DW Bundle: Incremental "
+                                    f"improvement {incre_improve:.4f}% <= "
+                                    f"{cfg.improve_tol}% for {stall_count} "
+                                    "consecutive iteration(s)."
+                                )
+                            break
+                    else:
+                        stall_count = 0
+                prev_objval = total_objval
+
+                if np.isfinite(bundle.best_dual):
+                    gap_denom = max(
+                        abs(total_objval), abs(bundle.best_dual), 1e-10
+                    )
+                    rmp_gap = (
+                        max(0.0, total_objval - bundle.best_dual)
+                        / gap_denom
+                        * 100.0
+                    )
+                    if rmp_gap <= cfg.rmp_gap_tol:
+                        if cfg.verbose:
+                            print(
+                                f"Terminate DW Bundle: RMPGap {rmp_gap:.4f}% "
+                                f"<= {cfg.rmp_gap_tol}%"
+                            )
+                        break
+            else:
+                total_objval = np.inf
+
+            if dw_iter == cfg.max_iter:
+                if cfg.verbose:
+                    print(
+                        f"Terminate DW Bundle: Reached max_iter={cfg.max_iter}."
+                    )
+                break
+
+            # Step 2: Solve proximal bundle dual QP for trial duals (pi, alpha).
+            b_sol = bundle.solve()
+            if b_sol.status == SolveStatus.TIME_LIMIT:
+                final_status = SolveStatus.TIME_LIMIT
+                break
+
+            # Step 3: Price subproblems at trial duals pi^k.
+            solutions = subproblems.update_and_solve(2, b_sol.lambdas)
+            added, total_subp_db, center_cut_sum = self._stage_bundle_solutions(
+                dw_iter=dw_iter,
+                solutions=solutions,
+                trial_lambdas=b_sol.lambdas,
+                trial_alphas=b_sol.alphas,
+                center_pi=bundle.center_pi,
+            )
+
+            dual_cert = self._compute_dual_bound(
+                used_exact_duals=False,
+                total_objval=total_objval if primal_feasible else 0.0,
+                pricing_lambdas=b_sol.lambdas,
+                alphas_exact=b_sol.alphas,
+                total_subp_dual_bound=total_subp_db,
+            )
+
+            # Linearization error of the newly generated cuts at center_pi.
+            lin_err = 0.0
+            if center_cut_sum is not None and np.isfinite(bundle.best_dual):
+                mov_center = self._compute_mov_dual_term(bundle.center_pi)
+                if np.isfinite(mov_center):
+                    cut_at_center = (
+                        self._obj_offset
+                        + float(bundle.center_pi @ self._dw_problem.master.rhs)
+                        + mov_center
+                        + center_cut_sum
+                    )
+                    lin_err = max(0.0, cut_at_center - bundle.best_dual)
+
+            # Step 4: Kiwiel serious/null test & adaptive weight update.
+            is_serious = bundle.update_model(
+                bundle_sol=b_sol,
+                dual_cert=dual_cert,
+                lin_err=lin_err,
+                primal_feasible=primal_feasible,
+            )
+
+            if np.isfinite(bundle.best_dual):
+                record.add_dual_bound(bundle.best_dual)
+
+            if primal_feasible and np.isfinite(bundle.best_dual):
+                gap_denom = max(abs(total_objval), abs(bundle.best_dual), 1e-10)
+                rmp_gap = (
+                    max(0.0, total_objval - bundle.best_dual)
+                    / gap_denom
+                    * 100.0
+                )
+
+            if cfg.verbose:
+                step_tag = "SERIOUS" if is_serious else "null   "
+                pr_str = (
+                    f"{total_objval:.6f}" if primal_feasible else "infeasible"
+                )
+                db_str = (
+                    f"{bundle.best_dual:.6f}"
+                    if np.isfinite(bundle.best_dual)
+                    else "-inf"
+                )
+                print(
+                    f"DW Bundle [{step_tag}]: RMP={pr_str}, "
+                    f"DualLB={db_str}, ModelUB={b_sol.model_val:.6f}, "
+                    f"RMPGap={rmp_gap:.4f}%, +{added} cols"
+                )
+
+            # Step 5: Termination & infeasibility verification checks.
+            if primal_feasible and rmp_gap <= cfg.rmp_gap_tol:
+                break
+
+            if (
+                primal_feasible
+                and added == 0
+                and b_sol.predicted_ascent <= cfg.bundle_min_increase
+            ):
+                break
+
+            # When primal RMP is still infeasible and bundle pricing stalls or
+            # hits the artificial dual cap, run a 1-shot Farkas check to either
+            # inject feasibility-improving columns or certify infeasibility.
+            if not primal_feasible and (
+                added == 0 or b_sol.hit_dual_cap or bundle.nstalls >= 3
+            ):
+                f_lam, f_alpha = master.get_duals()
+                f_sols = subproblems.update_and_solve(1, f_lam)
+                f_added, _ = self._stage_pricing_solutions(
+                    dw_iter, 1, f_sols, f_lam, f_alpha
+                )
+                if f_added == 0:
+                    raise ValueError(
+                        "Master problem is infeasible and no Farkas-improving "
+                        "proposal exists; the original problem is infeasible."
+                    )
+                added += f_added
+
+            if bundle.nstalls >= cfg.bundle_max_stalls:
+                if cfg.verbose:
+                    print(
+                        "Terminate DW Bundle: Reached max stalls "
+                        f"({cfg.bundle_max_stalls})."
+                    )
+                break
+
+            # Step 6: Sync newly staged proposals into dual QP and primal RMP.
+            if record.pending_pqs:
+                bundle.add_cuts(record.pending_pqs)
+                master.add_columns(record.pending_pqs)
+
+        # If columns were staged on the final iteration before exit, solve RMP
+        # once more so master.objval and primal x reflect all generated cols.
+        if record.pending_pqs:
+            bundle.add_cuts(record.pending_pqs)
+            master.add_columns(record.pending_pqs)
+            final_msol = master.solve()
+            if final_msol.status == SolveStatus.OPTIMAL:
+                self.phase = 2
+
+        if self.phase != 2:
+            raise ValueError(
+                f"Dantzig-Wolfe did not reach Phase II within "
+                f"{cfg.max_iter} iterations."
+            )
+
+        best_dual_bound = bundle.best_dual
+        assert master.objval is not None
+        final_lp_obj = master.objval + self._obj_offset
+        if np.isfinite(best_dual_bound):
+            gap_denom = max(abs(final_lp_obj), abs(best_dual_bound), 1e-10)
+            rmp_gap = (
+                max(0.0, final_lp_obj - best_dual_bound) / gap_denom * 100.0
+            )
+
+        self.dual_bound = best_dual_bound
+        self.rmp_gap = rmp_gap
+        self.incre_improve = incre_improve
+
+        if cfg.recover_integer:
+            self.reoptimize_with_binary_weights()
+
+        x_vec = self._reconstruct_primal()
+        assert master.objval is not None
+        final_objval = master.objval + self._obj_offset
+        master_time, subp_time = self.get_stats(mode="runtime")
+
+        return DWResult(
+            status=final_status,
+            objval=final_objval,
+            dual_bound=best_dual_bound,
+            rmp_gap=rmp_gap,
+            iterations=self.dw_iter,
+            x=x_vec,
+            var_names=self._var_names,
+            primal_objvals=list(record.primal_objvals),
+            dual_bounds=list(record.dual_bounds),
+            master_runtime=float(master_time),
+            subproblem_runtime=float(subp_time),
+        )
+
     def solve(self) -> DWResult:
         """Executes the Dantzig-Wolfe column generation loop.
+
+        Dispatches to single-phase proximal bundle column generation when
+        ``config.master_method == "bundle"``, or standard two-phase LP column
+        generation with optional Wentges dual smoothing when
+        ``config.master_method == "simplex"``.
 
         Returns:
             ``DWResult`` containing the final status, objective, bounds,
@@ -381,6 +746,8 @@ class DantzigWolfe:
                 Phase II within ``config.max_iter`` iterations.
         """
         master, subproblems, record = self._require_fitted()
+        if self.config.master_method == "bundle":
+            return self._solve_bundle()
         cfg = self.config
 
         prev_objval: float | None = None
@@ -650,16 +1017,22 @@ class DantzigWolfe:
         runtimes: dict[int | str, list[float]] = {
             k: list(v) for k, v in subproblems.runtimes.items()
         }
-        runtimes["master"] = list(master.runtimes)
+        master_times = list(master.runtimes)
+        if self.bundle_master is not None:
+            master_times.extend(self.bundle_master.runtimes)
+        runtimes["master"] = master_times
         return runtimes
 
     def get_itercounts_dict(self) -> dict[int | str, list[int]]:
-        """Returns per-iteration simplex counts keyed by block ID / 'master'."""
+        """Returns per-iteration simplex/QP counts by block ID or 'master'."""
         master, subproblems, _ = self._require_fitted()
         counts: dict[int | str, list[int]] = {
             k: list(v) for k, v in subproblems.itercounts.items()
         }
-        counts["master"] = list(master.itercounts)
+        master_counts = list(master.itercounts)
+        if self.bundle_master is not None:
+            master_counts.extend(self.bundle_master.itercounts)
+        counts["master"] = master_counts
         return counts
 
     def get_stats(
@@ -694,10 +1067,13 @@ class DantzigWolfe:
         return list(record.primal_objvals)
 
     def close(self) -> None:
-        """Releases master and subproblem solver resources."""
+        """Releases master, bundle dual, and subproblem solver resources."""
         if self.master_problem is not None:
             self.master_problem.close()
             self.master_problem = None
+        if self.bundle_master is not None:
+            self.bundle_master.close()
+            self.bundle_master = None
         if self.subproblems is not None:
             self.subproblems.close()
             self.subproblems = None
