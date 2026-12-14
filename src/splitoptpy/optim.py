@@ -34,14 +34,21 @@ class SolveStatus(StrEnum):
 
 @dataclass(slots=True)
 class Solution:
-    """Result returned by a single LP/MILP solve.
+    """Result returned by a single LP/MILP/QP solve.
 
     Attributes:
         status: Canonical termination status.
-        x: Primal optimal vector (when ``OPTIMAL``) or extreme ray (when
-            ``UNBOUNDED``), or ``None`` otherwise.
-        objval: Objective value (including ``obj_offset``) when ``OPTIMAL``,
+        x: Primal optimal vector (when ``OPTIMAL``), best incumbent (when
+            available on ``TIME_LIMIT``), or extreme ray (when ``UNBOUNDED``),
             or ``None`` otherwise.
+        objval: Primal objective value (including ``obj_offset``) when
+            available, or ``None`` otherwise. For a minimization MILP solved
+            with ``mipgap > 0``, ``objval`` is an upper bound on the true
+            minimum.
+        dual_bound: Certified lower bound on the minimization objective
+            (including ``obj_offset``), or ``None`` if unavailable. Equals
+            ``objval`` for optimal LPs/QPs and equals the solver's global MIP
+            dual bound (``mip_dual_bound`` / ``ObjBound``) for MILPs.
         is_ray: True when ``x`` represents an unbounded primal ray.
         runtime: Wall-clock solve duration in seconds.
         itercount: Solver simplex/barrier iteration count.
@@ -50,6 +57,7 @@ class Solution:
     status: SolveStatus
     x: np.ndarray | None
     objval: float | None
+    dual_bound: float | None = None
     is_ray: bool = False
     runtime: float = 0.0
     itercount: int = 0
@@ -292,6 +300,7 @@ class HighsBackend(SolverBackend):
         var_names: Sequence[str],
         config: SolverConfig | None = None,
         obj_offset: float = 0.0,
+        var_is_int: Sequence[bool] | None = None,
     ) -> None:
         """Initializes the HiGHS backend wrapper around a loaded model."""
         super().__init__(config=config)
@@ -301,7 +310,18 @@ class HighsBackend(SolverBackend):
         self._obj_offset = float(obj_offset)
         self._has_solved = False
         self._col_indices = np.arange(len(self._var_names), dtype=np.int32)
+        # Track per-variable integrality explicitly because HiGHS reports
+        # info.mip_dual_bound == 0.0 on pure LPs/QPs rather than the LP objval.
+        if var_is_int is None:
+            self._var_is_int: list[bool] = [False] * len(self._var_names)
+        else:
+            self._var_is_int = [bool(flag) for flag in var_is_int]
         self._apply_config()
+
+    @property
+    def _has_integers(self) -> bool:
+        """True when at least one column currently has integer integrality."""
+        return any(self._var_is_int)
 
     def _apply_config(self) -> None:
         """Applies SolverConfig options to the underlying Highs instance."""
@@ -398,12 +418,17 @@ class HighsBackend(SolverBackend):
         if m > 0:
             hlp.row_names_ = list(constr_names)
 
-        if not relax and n > 0 and np.any(vtypes_norm != "C"):
+        var_is_int = (
+            [False] * n
+            if relax or n == 0
+            else [vt != "C" for vt in vtypes_norm]
+        )
+        if any(var_is_int):
             hlp.integrality_ = [
-                hp.HighsVarType.kContinuous
-                if vt == "C"
-                else hp.HighsVarType.kInteger
-                for vt in vtypes_norm
+                hp.HighsVarType.kInteger
+                if is_int
+                else hp.HighsVarType.kContinuous
+                for is_int in var_is_int
             ]
 
         status = highs.passModel(hlp)
@@ -417,6 +442,7 @@ class HighsBackend(SolverBackend):
             var_names=var_names,
             config=config,
             obj_offset=obj_offset,
+            var_is_int=var_is_int,
         )
 
     @classmethod
@@ -490,6 +516,17 @@ class HighsBackend(SolverBackend):
             info = self._highs.getInfo()
             x = np.asarray(sol.col_value, dtype=np.float64).copy()
             objval = float(info.objective_function_value) + self._obj_offset
+            # For MILPs solved with mipgap > 0, objval is only the incumbent
+            # upper bound; extract the solver's certified MIP dual lower bound.
+            # Clamp to <= objval to absorb tiny floating-point overshoots.
+            if self._has_integers:
+                raw_db = float(info.mip_dual_bound)
+                if np.isfinite(raw_db) and abs(raw_db) < hp.kHighsInf * 0.5:
+                    dual_bound = min(raw_db + self._obj_offset, objval)
+                else:
+                    dual_bound = objval
+            else:
+                dual_bound = objval
             iters = max(
                 int(info.simplex_iteration_count),
                 int(getattr(info, "qp_iteration_count", 0)),
@@ -503,6 +540,7 @@ class HighsBackend(SolverBackend):
                 status=SolveStatus.OPTIMAL,
                 x=x,
                 objval=objval,
+                dual_bound=dual_bound,
                 is_ray=False,
                 runtime=elapsed,
                 itercount=iters,
@@ -582,10 +620,32 @@ class HighsBackend(SolverBackend):
 
         if model_status == hp.HighsModelStatus.kTimeLimit:
             self.status = SolveStatus.TIME_LIMIT
+            # Preserve any feasible primal incumbent and valid MIP dual bound
+            # discovered before hitting the time limit so callers can still
+            # certify lower bounds or extract columns from partial MIP solves.
+            x_tl: np.ndarray | None = None
+            obj_tl: float | None = None
+            db_tl: float | None = None
+            has_primal = (
+                info.primal_solution_status
+                == hp.SolutionStatus.kSolutionStatusFeasible
+            )
+            if has_primal:
+                sol = self._highs.getSolution()
+                x_tl = np.asarray(sol.col_value, dtype=np.float64).copy()
+                obj_tl = float(info.objective_function_value) + self._obj_offset
+                self.objval = obj_tl
+            if self._has_integers:
+                raw_db = float(info.mip_dual_bound)
+                if np.isfinite(raw_db) and abs(raw_db) < hp.kHighsInf * 0.5:
+                    db_tl = raw_db + self._obj_offset
+                    if obj_tl is not None:
+                        db_tl = min(db_tl, obj_tl)
             return Solution(
                 status=SolveStatus.TIME_LIMIT,
-                x=None,
-                objval=None,
+                x=x_tl,
+                objval=obj_tl,
+                dual_bound=db_tl,
                 is_ray=False,
                 runtime=elapsed,
                 itercount=iters,
@@ -684,11 +744,13 @@ class HighsBackend(SolverBackend):
         if status == hp.HighsStatus.kError:
             raise RuntimeError(f"HiGHS failed to add column {name!r}.")
 
-        if vt in ("B", "I"):
+        is_int = vt in ("B", "I")
+        if is_int:
             self._highs.changeColIntegrality(col_idx, hp.HighsVarType.kInteger)
 
         col_name = name if name else f"var_{col_idx}"
         self._var_names.append(col_name)
+        self._var_is_int.append(is_int)
         return col_idx
 
     def set_var_types(
@@ -715,6 +777,9 @@ class HighsBackend(SolverBackend):
         )
         if status == hp.HighsStatus.kError:
             raise RuntimeError("HiGHS failed to update variable types.")
+
+        for col_i, vt in zip(idx, vtypes_norm, strict=True):
+            self._var_is_int[int(col_i)] = vt != "C"
 
         bin_mask = vtypes_norm == "B"
         if np.any(bin_mask):
@@ -751,6 +816,7 @@ class HighsBackend(SolverBackend):
         self._highs.changeColsIntegrality(
             n, all_idx, [hp.HighsVarType.kContinuous] * n
         )
+        self._var_is_int = [False] * n
 
     def close(self) -> None:
         """Releases native HiGHS model memory."""
@@ -941,12 +1007,23 @@ class GurobiBackend(SolverBackend):
                 self._model.getAttr("X", self._vars), dtype=np.float64
             )
             objval = float(self._model.ObjVal) + self._obj_offset
+            # For MILPs solved with mipgap > 0, ObjBound is the certified
+            # global lower bound while ObjVal is the primal incumbent value.
+            if bool(self._model.IsMIP):
+                raw_db = float(self._model.ObjBound)
+                if np.isfinite(raw_db) and abs(raw_db) < 1e99:
+                    dual_bound = min(raw_db + self._obj_offset, objval)
+                else:
+                    dual_bound = objval
+            else:
+                dual_bound = objval
             self.status = SolveStatus.OPTIMAL
             self.objval = objval
             return Solution(
                 status=SolveStatus.OPTIMAL,
                 x=x,
                 objval=objval,
+                dual_bound=dual_bound,
                 is_ray=False,
                 runtime=elapsed,
                 itercount=self.itercount,
@@ -985,11 +1062,26 @@ class GurobiBackend(SolverBackend):
 
         if g_status == gp.GRB.TIME_LIMIT:
             self.status = SolveStatus.TIME_LIMIT
-            self.objval = None
+            x_tl: np.ndarray | None = None
+            obj_tl: float | None = None
+            db_tl: float | None = None
+            if int(self._model.SolCount) > 0:
+                x_tl = np.asarray(
+                    self._model.getAttr("X", self._vars), dtype=np.float64
+                )
+                obj_tl = float(self._model.ObjVal) + self._obj_offset
+            if bool(self._model.IsMIP):
+                raw_db = float(self._model.ObjBound)
+                if np.isfinite(raw_db) and abs(raw_db) < 1e99:
+                    db_tl = raw_db + self._obj_offset
+                    if obj_tl is not None:
+                        db_tl = min(db_tl, obj_tl)
+            self.objval = obj_tl
             return Solution(
                 status=SolveStatus.TIME_LIMIT,
-                x=None,
-                objval=None,
+                x=x_tl,
+                objval=obj_tl,
+                dual_bound=db_tl,
                 is_ray=False,
                 runtime=elapsed,
                 itercount=self.itercount,

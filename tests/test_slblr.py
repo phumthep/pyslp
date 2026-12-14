@@ -447,3 +447,32 @@ def test_slblr_coupled_knapsack_milp_tighter_than_lp_and_faster_than_mip() -> (
     rel_gap = (mip_sol.objval - res.dual_bound) / abs(mip_sol.objval) * 100.0
     assert rel_gap < 1.0
     assert slblr_wall < mip_wall
+
+
+def test_slblr_mip_dual_bound_valid_with_loose_subproblem_mipgap() -> None:
+    dw_problem = generate_random_block_lp(
+        n_blocks=3,
+        block_rows=6,
+        block_cols=10,
+        master_rows=4,
+        n_mov=2,
+        density=0.35,
+        integer=True,
+        seed=314,
+    )
+    lp = dw_problem.to_linear_program()
+    mip_opt = _solve_monolithic(lp)
+
+    cfg = SLBLRConfig(
+        max_iter=40,
+        zeta=2.0 / 3.0,
+        nu=0.0,
+        batch_size=1,
+        init_stepsize=0.05,
+        subproblem=SolverConfig(backend="highs", mipgap=0.3),
+    )
+    with SurrogateLagrangianRelaxation(cfg) as slblr:
+        slblr.fit(dw_problem)
+        res = slblr.solve()
+
+    assert res.dual_bound <= mip_opt + 1e-4

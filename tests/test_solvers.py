@@ -149,4 +149,36 @@ def test_highs_mip_relax_and_fix_vars() -> None:
         )
         fixed_sol = solver.optimize()
         assert fixed_sol.objval == pytest.approx(-2.0, abs=1e-7)
+        assert fixed_sol.dual_bound == pytest.approx(-2.0, abs=1e-7)
         np.testing.assert_allclose(fixed_sol.x, [0.0, 1.0], atol=1e-7)
+
+
+def test_highs_mip_returns_certified_dual_bound_with_loose_mipgap() -> None:
+    # Build a multi-item knapsack MIP and solve with a loose mipgap=0.5.
+    # The returned dual_bound must never exceed the true MIP optimum or objval.
+    rng = np.random.default_rng(7)
+    n = 30
+    weights = rng.integers(5, 25, size=n).astype(np.float64)
+    values = -(weights + rng.integers(1, 10, size=n).astype(np.float64))
+    lp = LinearProgram.from_arrays(
+        c=values,
+        A=weights.reshape(1, -1),
+        rhs=[float(0.5 * np.sum(weights))],
+        senses=["L"],
+        lb=np.zeros(n),
+        ub=np.ones(n),
+        vtypes=["B"] * n,
+    )
+    with create_solver(lp, SolverConfig(backend="highs", mipgap=0.0)) as exact:
+        exact_sol = exact.optimize()
+        assert exact_sol.status == SolveStatus.OPTIMAL
+        assert exact_sol.objval is not None
+        assert exact_sol.dual_bound == pytest.approx(exact_sol.objval, abs=1e-6)
+
+    with create_solver(lp, SolverConfig(backend="highs", mipgap=0.5)) as loose:
+        loose_sol = loose.optimize()
+        assert loose_sol.status == SolveStatus.OPTIMAL
+        assert loose_sol.objval is not None
+        assert loose_sol.dual_bound is not None
+        assert loose_sol.dual_bound <= exact_sol.objval + 1e-6
+        assert loose_sol.dual_bound <= loose_sol.objval + 1e-6

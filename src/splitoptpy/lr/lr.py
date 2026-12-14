@@ -362,7 +362,10 @@ class LagrangianRelaxation:
         solves in closed form when MOVs are only box-constrained.
 
         Returns:
-            When bounded: ``(y, reduced_obj, orig_obj, a_mov_c @ y)``.
+            When bounded: ``(y, dual_red_obj, orig_obj, a_mov_c @ y)`` where
+            ``dual_red_obj`` is a certified lower bound on the reduced MOV
+            subproblem minimum (using ``sol.dual_bound`` when solving an
+            integer MOV subproblem with ``mipgap > 0``).
             When unbounded: ``(None, None, ray_rc, ray_coupling_col)`` where
             ``ray_rc < 0``.
         """
@@ -399,8 +402,13 @@ class LagrangianRelaxation:
                 ray_rc = float(eff_c @ sol.x)
                 return None, None, ray_rc, q_mov_c
             assert sol.objval is not None
+            # Use the solver's certified MIP dual bound (<= incumbent objval)
+            # so L(mu) remains a valid global lower bound even when mipgap > 0.
+            dual_red_obj = (
+                sol.dual_bound if sol.dual_bound is not None else sol.objval
+            )
             orig_obj = float(master.c_mov @ sol.x)
-            return sol.x, sol.objval, orig_obj, q_mov_c
+            return sol.x, dual_red_obj, orig_obj, q_mov_c
 
         # Closed-form box-constrained solve (no pure-MOV constraints).
         y = np.empty(n_mov, dtype=np.float64)
@@ -581,10 +589,16 @@ class LagrangianRelaxation:
                     continue
 
                 assert sol.objval is not None
+                # Use the certified MIP dual bound (rather than primal
+                # incumbent objval) so L(mu) stays a provably valid lower bound
+                # even when subproblems are MILPs solved with mipgap > 0.
+                block_dual = (
+                    sol.dual_bound if sol.dual_bound is not None else sol.objval
+                )
                 start, end = self._block_var_offsets[subp.block_id]
                 x_iter[start:end] = sol.x
                 q_total_c += q_j_c
-                dual_val += sol.objval
+                dual_val += block_dual
                 primal_orig_obj += obj_orig_j
 
             if final_status == SolveStatus.TIME_LIMIT:

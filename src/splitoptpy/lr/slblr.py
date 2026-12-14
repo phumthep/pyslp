@@ -638,10 +638,19 @@ class SurrogateLagrangianRelaxation:
     def _solve_mov_subproblem(
         self, mu_c: np.ndarray
     ) -> (
-        tuple[np.ndarray, float, float, np.ndarray]
-        | tuple[None, None, float, np.ndarray]
+        tuple[np.ndarray, float, float, float, np.ndarray]
+        | tuple[None, None, None, float, np.ndarray]
     ):
-        """Solves the master-only subproblem over coupling multipliers."""
+        """Solves the master-only subproblem over coupling multipliers.
+
+        Returns:
+            When bounded: ``(y, primal_red_obj, dual_red_obj, orig_obj,
+            q_mov_c)``. ``primal_red_obj`` is the incumbent reduced objective
+            used for the surrogate optimality test (Eq. 11), while
+            ``dual_red_obj`` is the certified MIP dual bound used for exact
+            Lagrangian dual certification.
+            When unbounded: ``(None, None, None, ray_rc, ray_col)``.
+        """
         assert self._master is not None
         master = self._master
         n_mov = master.num_mov
@@ -649,6 +658,7 @@ class SurrogateLagrangianRelaxation:
         if n_mov == 0:
             return (
                 np.empty(0, dtype=np.float64),
+                0.0,
                 0.0,
                 0.0,
                 np.zeros(m_c, dtype=np.float64),
@@ -673,10 +683,13 @@ class SurrogateLagrangianRelaxation:
             q_mov_c = np.asarray(self._a_mov_c @ sol.x, dtype=np.float64)
             if sol.is_ray:
                 ray_rc = float(eff_c @ sol.x)
-                return None, None, ray_rc, q_mov_c
+                return None, None, None, ray_rc, q_mov_c
             assert sol.objval is not None
+            dual_red_obj = (
+                sol.dual_bound if sol.dual_bound is not None else sol.objval
+            )
             orig_obj = float(master.c_mov @ sol.x)
-            return sol.x, sol.objval, orig_obj, q_mov_c
+            return sol.x, sol.objval, dual_red_obj, orig_obj, q_mov_c
 
         y = np.empty(n_mov, dtype=np.float64)
         for j in range(n_mov):
@@ -688,14 +701,14 @@ class SurrogateLagrangianRelaxation:
                     ray = np.zeros(n_mov, dtype=np.float64)
                     ray[j] = 1.0
                     ray_col = np.asarray(self._a_mov_c @ ray, dtype=np.float64)
-                    return None, None, cj, ray_col
+                    return None, None, None, cj, ray_col
                 y[j] = hi
             elif cj > 1e-12:
                 if not np.isfinite(lo):
                     ray = np.zeros(n_mov, dtype=np.float64)
                     ray[j] = -1.0
                     ray_col = np.asarray(self._a_mov_c @ ray, dtype=np.float64)
-                    return None, None, -cj, ray_col
+                    return None, None, None, -cj, ray_col
                 y[j] = lo
             else:
                 if lo <= 0.0 <= hi:
@@ -710,7 +723,7 @@ class SurrogateLagrangianRelaxation:
         reduced_obj = float(eff_c @ y)
         orig_obj = float(master.c_mov @ y)
         q_mov_c = np.asarray(self._a_mov_c @ y, dtype=np.float64)
-        return y, reduced_obj, orig_obj, q_mov_c
+        return y, reduced_obj, reduced_obj, orig_obj, q_mov_c
 
     def _evaluate_exact_dual(
         self,
@@ -742,7 +755,7 @@ class SurrogateLagrangianRelaxation:
         c_rhs = self._coupling_rhs
         m_c = int(c_rows.size)
 
-        y_mov, mov_red_obj, mov_orig_or_rc, q_mov_c = (
+        y_mov, _, mov_dual_obj, mov_orig_or_rc, q_mov_c = (
             self._solve_mov_subproblem(mu_c)
         )
         if y_mov is None:
@@ -789,7 +802,7 @@ class SurrogateLagrangianRelaxation:
         block_qs: list[np.ndarray] = []
 
         dual_val = (
-            -float(mu_c @ c_rhs) + dw_problem.obj_offset + float(mov_red_obj)
+            -float(mu_c @ c_rhs) + dw_problem.obj_offset + float(mov_dual_obj)
         )
         total_orig_obj = dw_problem.obj_offset + float(mov_orig_or_rc)
 
@@ -825,12 +838,17 @@ class SurrogateLagrangianRelaxation:
                 continue
 
             assert sol.objval is not None
+            # Certify q(mu_c) using the solver's MIP dual lower bound rather
+            # than the primal incumbent so q(mu_c) <= z* even when mipgap > 0.
+            block_dual = (
+                sol.dual_bound if sol.dual_bound is not None else sol.objval
+            )
             start, end = self._block_var_offsets[subp.block_id]
             x_full[start:end] = sol.x
             block_xs.append(sol.x.copy())
             block_orig_objs.append(obj_orig_j)
             block_qs.append(q_j_c)
-            dual_val += sol.objval
+            dual_val += block_dual
             total_orig_obj += obj_orig_j
 
         if repaired_ray:
@@ -1070,7 +1088,7 @@ class SurrogateLagrangianRelaxation:
 
                 # Solve MOV unit if included in this batch.
                 if solve_mov:
-                    y_new, mov_red_new, mov_orig_or_rc, q_mov_new = (
+                    y_new, mov_red_new, _, mov_orig_or_rc, q_mov_new = (
                         self._solve_mov_subproblem(mu_c)
                     )
                     if y_new is None:

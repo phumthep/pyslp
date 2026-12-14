@@ -60,7 +60,7 @@ All backends implementing `SolverBackend` must follow these canonical convention
 
 | Case | Return Value | Mathematical Convention |
 | :--- | :--- | :--- |
-| `SolveStatus.OPTIMAL` | `get_duals()` → $\pi$ | Standard LP duals: $\pi_i \le 0$ for $\le$, $\pi_i \ge 0$ for $\ge$, strong duality $\pi^\top b = c^\top x^*$. |
+| `SolveStatus.OPTIMAL` | `get_duals()` → $\pi$, `Solution.dual_bound` | Standard LP duals: $\pi_i \le 0$ for $\le$, $\pi_i \ge 0$ for $\ge$, strong duality $\pi^\top b = c^\top x^*$. For MILPs, `Solution.objval` is the incumbent upper bound while `Solution.dual_bound` is the certified global lower bound (`mip_dual_bound` / `ObjBound`). |
 | `SolveStatus.INFEASIBLE` | `get_duals()` → $f$ | Canonical Farkas dual ray: $f^\top A \ge 0$ (for $x \ge 0$) and $f^\top b < 0$. A new column $q$ breaks infeasibility when $f^\top q < 0$. |
 | `SolveStatus.UNBOUNDED` | `Solution.x` → $r$ (`is_ray=True`) | Unbounded primal ray: $c^\top r < 0$, $A r \le 0$ (for $\le$ rows), $r \ge 0$. |
 

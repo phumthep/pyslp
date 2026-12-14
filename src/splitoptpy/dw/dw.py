@@ -7,6 +7,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 
 from splitoptpy.config import DWConfig
 from splitoptpy.dw.master import MasterProblem
@@ -82,6 +83,7 @@ class DantzigWolfe:
         self._obj_offset: float = 0.0
         self._block_var_offsets: list[tuple[int, int]] = []
         self._var_names: tuple[str, ...] = ()
+        self._a_mov_t: sp.csr_matrix | None = None
 
         self.phase: int = 1
         self.dw_iter: int = 0
@@ -103,6 +105,13 @@ class DantzigWolfe:
         self._dw_problem = dw_problem
         self._obj_offset = dw_problem.obj_offset
         self._var_names = dw_problem.var_names
+        # Pre-transpose A_mov once to evaluate exact MOV Lagrangian dual terms
+        # during Wentges-stabilized pricing iterations in O(nnz).
+        self._a_mov_t = (
+            dw_problem.master.A_mov.T.tocsr()
+            if dw_problem.master.has_mov
+            else None
+        )
 
         offsets: list[tuple[int, int]] = []
         cursor = 0
@@ -163,6 +172,110 @@ class DantzigWolfe:
             raise RuntimeError("Call fit(dw_problem) before solve().")
         return self.master_problem, self.subproblems, self.record
 
+    def _project_master_duals(self, lambdas: np.ndarray) -> np.ndarray:
+        """Clamps master duals to exact LP sign feasibility for safety.
+
+        Under minimization with canonical LP dual conventions, ``<=`` rows have
+        ``lambda <= 0``, ``>=`` rows have ``lambda >= 0``, and ``=`` rows are
+        free. Clamping removes tiny floating-point sign noise after convex
+        combinations so stabilized Lagrangian dual bounds remain strictly valid.
+        """
+        assert self._dw_problem is not None
+        senses = self._dw_problem.master.senses
+        proj = np.asarray(lambdas, dtype=np.float64).copy()
+        proj[senses == "L"] = np.minimum(proj[senses == "L"], 0.0)
+        proj[senses == "G"] = np.maximum(proj[senses == "G"], 0.0)
+        return proj
+
+    def _compute_mov_dual_term(self, lambdas: np.ndarray) -> float:
+        """Evaluates ``min_{lb <= y <= ub} (c_mov - A_mov^T lam)^T y``.
+
+        Used to compute a valid Lagrangian lower bound at any sign-feasible
+        stabilized dual vector ``lambdas``. Returns ``-np.inf`` if an unbounded
+        master-only variable has a dual-infeasible reduced cost.
+        """
+        assert self._dw_problem is not None
+        m_data = self._dw_problem.master
+        if not m_data.has_mov:
+            return 0.0
+        assert self._a_mov_t is not None
+
+        reduced = m_data.c_mov - np.asarray(
+            self._a_mov_t @ lambdas, dtype=np.float64
+        )
+        tol = 1e-9
+        mov_term = 0.0
+
+        pos = reduced > tol
+        if np.any(pos):
+            lb_pos = m_data.lb_mov[pos]
+            if not np.all(np.isfinite(lb_pos)):
+                return -np.inf
+            mov_term += float(reduced[pos] @ lb_pos)
+
+        neg = reduced < -tol
+        if np.any(neg):
+            ub_neg = m_data.ub_mov[neg]
+            if not np.all(np.isfinite(ub_neg)):
+                return -np.inf
+            mov_term += float(reduced[neg] @ ub_neg)
+
+        return mov_term
+
+    def _compute_dual_bound(
+        self,
+        used_exact_duals: bool,
+        total_objval: float,
+        pricing_lambdas: np.ndarray,
+        alphas_exact: np.ndarray,
+        total_subp_dual_bound: float | None,
+    ) -> float | None:
+        """Computes a certified Lagrangian lower bound from pricing solves.
+
+        Uses the subproblem MIP dual bounds (``Solution.dual_bound``) rather
+        than primal incumbents so the bound remains mathematically valid even
+        when MIP subproblems terminate with ``mipgap > 0`` or ``TIME_LIMIT``.
+
+        Args:
+            used_exact_duals: True when subproblems were priced using the
+                current RMP's exact optimal duals.
+            total_objval: Current RMP primal objective (including
+                ``obj_offset``).
+            pricing_lambdas: Dual vector actually passed to the pricing
+                subproblems.
+            alphas_exact: Exact RMP convexity-constraint duals.
+            total_subp_dual_bound: Sum of certified subproblem lower bounds
+                across all blocks, or ``None`` if any block returned an extreme
+                ray or lacked a finite dual bound.
+
+        Returns:
+            Certified Lagrangian lower bound, or ``None`` if unavailable.
+        """
+        if total_subp_dual_bound is None:
+            return None
+
+        if used_exact_duals:
+            # By LP strong duality on the RMP (including any MOV bound duals):
+            #   L(lam) = total_objval + sum_j (z_j*(lam) - alpha_j).
+            return (
+                total_objval
+                + total_subp_dual_bound
+                - float(np.sum(alphas_exact))
+            )
+
+        # For Wentges-stabilized duals lam_tilde, evaluate L(lam_tilde)
+        # directly using rhs^T lam_tilde + MOV closed-form dual + subp bounds.
+        assert self._dw_problem is not None
+        mov_term = self._compute_mov_dual_term(pricing_lambdas)
+        if not np.isfinite(mov_term):
+            return None
+        return (
+            self._obj_offset
+            + float(pricing_lambdas @ self._dw_problem.master.rhs)
+            + mov_term
+            + total_subp_dual_bound
+        )
+
     def _stage_pricing_solutions(
         self,
         dw_iter: int,
@@ -181,14 +294,16 @@ class DantzigWolfe:
             alphas_exact: Exact RMP convexity duals (or Farkas duals).
 
         Returns:
-            Tuple ``(num_added, total_exact_rc)``. ``total_exact_rc`` is the
-            sum of exact reduced costs across all blocks when in Phase II and
-            all subproblems are bounded; otherwise ``None``.
+            Tuple ``(num_added, total_subp_dual_bound)``.
+            ``total_subp_dual_bound`` is the sum of certified subproblem lower
+            bounds ``sol.dual_bound`` across all blocks when in Phase II and
+            every subproblem is bounded with a finite dual bound; otherwise
+            ``None``.
         """
         _, subproblems, record = self._require_fitted()
         rc_tol = self.config.rc_tol
         num_added = 0
-        total_rc = 0.0
+        total_subp_dual_bound = 0.0
         all_bounded = True
 
         for subp, sol in zip(subproblems.items, solutions, strict=True):
@@ -197,6 +312,19 @@ class DantzigWolfe:
                     f"Subproblem {subp.block_id} is infeasible; original "
                     "problem is infeasible."
                 )
+
+            # Accumulate certified subproblem lower bound for Phase II. Using
+            # sol.dual_bound (MIP ObjBound) guarantees validity even when
+            # subproblem.mipgap > 0 or a subproblem hits TIME_LIMIT.
+            if phase == 2:
+                block_db = (
+                    sol.dual_bound if sol.dual_bound is not None else sol.objval
+                )
+                if sol.is_ray or block_db is None or not np.isfinite(block_db):
+                    all_bounded = False
+                else:
+                    total_subp_dual_bound += float(block_db)
+
             if sol.x is None:
                 all_bounded = False
                 continue
@@ -223,12 +351,13 @@ class DantzigWolfe:
                         if record.add_proposal(prop, obj_coeff, q_master):
                             num_added += 1
                 else:
+                    # Column entry is always checked against exact RMP duals
+                    # using the actual incumbent proposal x.
                     rc = (
                         obj_coeff
                         - float(lambdas_exact @ q_master)
                         - float(alphas_exact[subp.block_id])
                     )
-                    total_rc += rc
                     if rc < -rc_tol:
                         prop = Proposal.from_solution(
                             sol, dw_iter, subp.block_id
@@ -236,7 +365,9 @@ class DantzigWolfe:
                         if record.add_proposal(prop, obj_coeff, q_master):
                             num_added += 1
 
-        return num_added, (total_rc if (phase == 2 and all_bounded) else None)
+        return num_added, (
+            total_subp_dual_bound if (phase == 2 and all_bounded) else None
+        )
 
     def solve(self) -> DWResult:
         """Executes the Dantzig-Wolfe column generation loop.
@@ -257,6 +388,7 @@ class DantzigWolfe:
         incumbent_lambdas: np.ndarray | None = None
         rmp_gap = np.inf
         incre_improve = np.inf
+        stall_count = 0
         final_status = SolveStatus.OPTIMAL
 
         for dw_iter in range(1, cfg.max_iter + 1):
@@ -298,12 +430,17 @@ class DantzigWolfe:
                 denom = max(abs(total_objval), 1e-10)
                 incre_improve = abs(total_objval - prev_objval) / denom * 100.0
                 if cfg.improve_tol >= 0.0 and incre_improve <= cfg.improve_tol:
-                    if cfg.verbose:
-                        print(
-                            "Terminate DW: Incremental improvement "
-                            f"{incre_improve:.4f}% <= {cfg.improve_tol}%"
-                        )
-                    break
+                    stall_count += 1
+                    if stall_count >= cfg.improve_patience:
+                        if cfg.verbose:
+                            print(
+                                "Terminate DW: Incremental improvement "
+                                f"{incre_improve:.4f}% <= {cfg.improve_tol}% "
+                                f"for {stall_count} consecutive iteration(s)."
+                            )
+                        break
+                else:
+                    stall_count = 0
             prev_objval = total_objval
 
             if dw_iter == cfg.max_iter:
@@ -311,10 +448,11 @@ class DantzigWolfe:
                     print(f"Terminate DW: Reached max_iter={cfg.max_iter}.")
                 break
 
-            # Optional Wentges dual stabilization with misprice fallback.
+            # Optional Wentges dual stabilization with serious-step center
+            # updates and exact misprice fallback.
             used_exact_duals = True
             if cfg.stabilization_alpha > 0.0 and incumbent_lambdas is not None:
-                pricing_lambdas = (
+                pricing_lambdas = self._project_master_duals(
                     cfg.stabilization_alpha * incumbent_lambdas
                     + (1.0 - cfg.stabilization_alpha) * lambdas
                 )
@@ -323,28 +461,62 @@ class DantzigWolfe:
                 pricing_lambdas = lambdas
 
             solutions = subproblems.update_and_solve(2, pricing_lambdas)
-            added, total_rc = self._stage_pricing_solutions(
+            added, total_subp_db = self._stage_pricing_solutions(
                 dw_iter, 2, solutions, lambdas, alphas
             )
+            iter_dual_bound = self._compute_dual_bound(
+                used_exact_duals=used_exact_duals,
+                total_objval=total_objval,
+                pricing_lambdas=pricing_lambdas,
+                alphas_exact=alphas,
+                total_subp_dual_bound=total_subp_db,
+            )
+
+            # Serious-step center update: advance incumbent_lambdas only when
+            # the trial dual point strictly improves the certified Lagrangian
+            # lower bound (or on initialization / unbounded-ray recovery).
+            if incumbent_lambdas is None:
+                incumbent_lambdas = lambdas.copy()
+            if iter_dual_bound is not None:
+                if iter_dual_bound > best_dual_bound + 1e-10:
+                    best_dual_bound = iter_dual_bound
+                    incumbent_lambdas = pricing_lambdas.copy()
+            elif used_exact_duals:
+                incumbent_lambdas = lambdas.copy()
 
             # Misprice fallback: if stabilized pricing yielded no entering
-            # columns, re-price with exact RMP duals to certify optimality.
-            if not used_exact_duals and added == 0:
+            # columns and the certified gap is still above tolerance, re-price
+            # with exact RMP duals to certify optimality or find entering cols.
+            gap_already_met = False
+            if np.isfinite(best_dual_bound):
+                gap_denom = max(abs(total_objval), abs(best_dual_bound), 1e-10)
+                curr_gap = (
+                    max(0.0, total_objval - best_dual_bound) / gap_denom * 100.0
+                )
+                gap_already_met = curr_gap <= cfg.rmp_gap_tol
+
+            if not used_exact_duals and added == 0 and not gap_already_met:
                 solutions = subproblems.update_and_solve(2, lambdas)
-                added, total_rc = self._stage_pricing_solutions(
+                added, total_subp_db = self._stage_pricing_solutions(
                     dw_iter, 2, solutions, lambdas, alphas
                 )
                 used_exact_duals = True
+                exact_db = self._compute_dual_bound(
+                    used_exact_duals=True,
+                    total_objval=total_objval,
+                    pricing_lambdas=lambdas,
+                    alphas_exact=alphas,
+                    total_subp_dual_bound=total_subp_db,
+                )
+                if exact_db is not None:
+                    iter_dual_bound = exact_db
+                    if exact_db > best_dual_bound + 1e-10:
+                        best_dual_bound = exact_db
+                        incumbent_lambdas = lambdas.copy()
+                else:
+                    incumbent_lambdas = lambdas.copy()
 
-            incumbent_lambdas = (
-                pricing_lambdas.copy()
-                if not used_exact_duals
-                else lambdas.copy()
-            )
-
-            if used_exact_duals and total_rc is not None:
-                iter_dual_bound = total_objval + total_rc
-                best_dual_bound = max(best_dual_bound, iter_dual_bound)
+            if np.isfinite(best_dual_bound):
                 record.add_dual_bound(best_dual_bound)
 
                 gap_denom = max(abs(total_objval), abs(best_dual_bound), 1e-10)

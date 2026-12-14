@@ -68,6 +68,10 @@ class DWConfig:
         max_iter: Maximum number of master-problem iterations (>= 1).
         improve_tol: Termination threshold for incremental objective
             improvement in percent. Values < 0 disable this criterion.
+        improve_patience: Consecutive Phase II iterations with improvement
+            ``<= improve_tol`` required before terminating (>= 1). Setting
+            values > 1 prevents premature termination on degenerate RMP
+            plateaus.
         rmp_gap_tol: Termination threshold for the relative RMP-to-dual-bound
             gap in percent (>= 0).
         rc_tol: Minimum negative reduced-cost magnitude required to enter a
@@ -89,6 +93,7 @@ class DWConfig:
 
     max_iter: int = 200
     improve_tol: float = -1.0
+    improve_patience: int = 1
     rmp_gap_tol: float = 1e-4
     rc_tol: float = 1e-6
     recover_integer: bool = False
@@ -107,6 +112,10 @@ class DWConfig:
     def __post_init__(self) -> None:
         if self.max_iter < 1:
             raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
+        if self.improve_patience < 1:
+            raise ValueError(
+                f"improve_patience must be >= 1, got {self.improve_patience}."
+            )
         if self.rmp_gap_tol < 0.0:
             raise ValueError(
                 f"rmp_gap_tol must be >= 0, got {self.rmp_gap_tol}."

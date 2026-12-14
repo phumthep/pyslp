@@ -273,3 +273,134 @@ def test_dw_end_to_end_from_mps_dec(tmp_path: Path) -> None:
         res = dw.solve()
 
     assert res.objval == pytest.approx(true_obj, rel=1e-4, abs=1e-4)
+
+
+def test_dw_handles_integer_master_only_variables() -> None:
+    # Master-only binary and integer variables must be relaxed during LP column
+    # generation (so LP duals exist) and restored during integer recovery.
+    lp = LinearProgram.from_arrays(
+        c=[-4.0, -3.0, -5.0, -2.0],
+        A=np.array(
+            [
+                # Master coupling: x0 + x1 + 2*y_bin + y_int <= 5
+                [1.0, 1.0, 2.0, 1.0],
+                # Block 0: x0 <= 2
+                [1.0, 0.0, 0.0, 0.0],
+                # Block 1: x1 <= 2
+                [0.0, 1.0, 0.0, 0.0],
+            ]
+        ),
+        rhs=[5.0, 2.0, 2.0],
+        senses=["L", "L", "L"],
+        lb=[0.0, 0.0, 0.0, 0.0],
+        ub=[2.0, 2.0, 1.0, 3.0],
+        vtypes=["B", "B", "B", "I"],
+        var_names=["x0", "x1", "y_bin", "y_int"],
+        constr_names=["m0", "b0", "b1"],
+    )
+    dw_problem = DWProblem.from_linear_program(lp, np.array([0, 1, 2]))
+    mip_opt, _ = _solve_monolithic(lp)
+
+    with DantzigWolfe(DWConfig(max_iter=50, rmp_gap_tol=1e-6)) as dw:
+        dw.fit(dw_problem)
+        res = dw.solve()
+        assert res.status == SolveStatus.OPTIMAL
+        assert res.dual_bound <= mip_opt + 1e-5
+        assert res.objval <= mip_opt + 1e-5
+
+        # Integer recovery must restore integrality on MOVs as well as betas.
+        int_obj = dw.reoptimize_with_binary_weights()
+        assert int_obj is not None
+        assert int_obj >= mip_opt - 1e-5
+        _, int_df = dw.get_solution()
+        vals = int_df["value"].to_numpy()
+        np.testing.assert_allclose(vals, np.round(vals), atol=1e-5)
+        _assert_feasible(lp, vals)
+
+
+def test_dw_wentges_updates_dual_bound_on_stabilized_iterations() -> None:
+    dw_problem = generate_random_block_lp(
+        n_blocks=4,
+        block_rows=10,
+        block_cols=12,
+        master_rows=6,
+        n_mov=4,
+        density=0.25,
+        integer=False,
+        seed=2026,
+    )
+    lp = dw_problem.to_linear_program()
+    true_obj, _ = _solve_monolithic(lp)
+
+    cfg = DWConfig(
+        max_iter=150,
+        rmp_gap_tol=1e-5,
+        stabilization_alpha=0.4,
+    )
+    with DantzigWolfe(cfg) as dw:
+        dw.fit(dw_problem)
+        res = dw.solve()
+
+    assert res.status == SolveStatus.OPTIMAL
+    assert res.objval == pytest.approx(true_obj, rel=1e-4, abs=1e-4)
+    assert res.dual_bound <= true_obj + 1e-4
+    # Dual bounds should be certified throughout stabilized Phase II iterations,
+    # not only at misprice fallbacks.
+    assert len(res.dual_bounds) >= max(1, len(res.primal_objvals) - 1)
+    assert all(b <= true_obj + 1e-4 for b in res.dual_bounds)
+
+
+def test_dw_mip_dual_bound_remains_valid_with_loose_subproblem_mipgap() -> None:
+    dw_problem = generate_random_block_lp(
+        n_blocks=3,
+        block_rows=6,
+        block_cols=10,
+        master_rows=4,
+        n_mov=2,
+        density=0.35,
+        integer=True,
+        seed=314,
+    )
+    lp = dw_problem.to_linear_program()
+    mip_opt, _ = _solve_monolithic(lp)
+
+    cfg = DWConfig(
+        max_iter=80,
+        rmp_gap_tol=1e-4,
+        stabilization_alpha=0.25,
+        subproblem=SolverConfig(backend="highs", mipgap=0.3),
+    )
+    with DantzigWolfe(cfg) as dw:
+        dw.fit(dw_problem)
+        res = dw.solve()
+
+    # Even with 30% subproblem mipgap, certified dual_bound must stay <= opt.
+    assert res.dual_bound <= mip_opt + 1e-4
+    assert res.dual_bound <= res.objval + 1e-4
+
+
+def test_dw_improve_patience_delays_plateau_termination() -> None:
+    dw_problem = generate_random_block_lp(
+        n_blocks=3,
+        block_rows=8,
+        block_cols=10,
+        master_rows=5,
+        n_mov=2,
+        density=0.3,
+        seed=55,
+    )
+    lp = dw_problem.to_linear_program()
+    true_obj, _ = _solve_monolithic(lp)
+
+    cfg = DWConfig(
+        max_iter=150,
+        improve_tol=1e-3,
+        improve_patience=5,
+        rmp_gap_tol=1e-5,
+    )
+    with DantzigWolfe(cfg) as dw:
+        dw.fit(dw_problem)
+        res = dw.solve()
+
+    assert res.status == SolveStatus.OPTIMAL
+    assert res.objval == pytest.approx(true_obj, rel=1e-3, abs=1e-3)

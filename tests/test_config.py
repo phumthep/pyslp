@@ -59,6 +59,7 @@ def test_solver_config_validation(kwargs: dict[str, object]) -> None:
     "kwargs",
     [
         {"max_iter": 0},
+        {"improve_patience": 0},
         {"rmp_gap_tol": -1e-4},
         {"rc_tol": -1e-6},
         {"stabilization_alpha": -0.1},

@@ -400,3 +400,30 @@ def test_lr_faster_than_monolithic_on_coupled_knapsack_milp() -> None:
 
     # Parallel LR beats monolithic HiGHS branch-and-bound wall-clock time.
     assert lr_wall < mip_wall
+
+
+def test_lr_mip_dual_bound_valid_with_loose_subproblem_mipgap() -> None:
+    dw_problem = generate_random_block_lp(
+        n_blocks=3,
+        block_rows=6,
+        block_cols=10,
+        master_rows=4,
+        n_mov=2,
+        density=0.35,
+        integer=True,
+        seed=314,
+    )
+    lp = dw_problem.to_linear_program()
+    mip_opt = _solve_monolithic(lp)
+
+    cfg = LRConfig(
+        max_iter=40,
+        step_rule="adam",
+        step_scale=0.5,
+        subproblem=SolverConfig(backend="highs", mipgap=0.3),
+    )
+    with LagrangianRelaxation(cfg) as lr:
+        lr.fit(dw_problem)
+        res = lr.solve()
+
+    assert res.dual_bound <= mip_opt + 1e-4

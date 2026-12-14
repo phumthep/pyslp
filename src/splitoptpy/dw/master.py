@@ -50,6 +50,7 @@ class MasterProblem:
         n_subproblems: int,
         num_mov: int,
         mov_names: tuple[str, ...],
+        mov_vtypes: np.ndarray | None = None,
         verbose: bool = False,
     ) -> None:
         """Initializes the Restricted Master Problem wrapper.
@@ -60,6 +61,10 @@ class MasterProblem:
             n_subproblems: Number of subproblem blocks (convexity constraints).
             num_mov: Number of master-only variables (leading columns).
             mov_names: Names of master-only variables.
+            mov_vtypes: Original variable types (``'C'``, ``'B'``, ``'I'``) for
+                master-only variables, saved so integer MOVs can be relaxed
+                during LP column generation and restored during integer
+                recovery.
             verbose: Whether to print master solve headers.
         """
         self.solver = solver
@@ -67,6 +72,10 @@ class MasterProblem:
         self.n_subproblems = int(n_subproblems)
         self.num_mov = int(num_mov)
         self.mov_names = mov_names
+        if mov_vtypes is None:
+            self.mov_vtypes = np.full(self.num_mov, "C", dtype="<U1")
+        else:
+            self.mov_vtypes = np.asarray(mov_vtypes, dtype="<U1").copy()
         self.verbose = bool(verbose)
 
         self.beta_columns: list[BetaColumn] = []
@@ -115,6 +124,10 @@ class MasterProblem:
         else:
             a_init = sp.csc_matrix((m_master + n_subp, 0), dtype=np.float64)
 
+        # Always relax MOV integrality during LP column generation: LP duals
+        # and Farkas dual rays are only defined for a continuous RMP. Original
+        # MOV integrality is preserved on ``mov_vtypes`` and restored during
+        # integer recovery (``convert_betas_to_binary``).
         solver = create_solver_from_parts(
             c=m_data.c_mov,
             A=a_init,
@@ -126,7 +139,7 @@ class MasterProblem:
             var_names=m_data.var_names_mov,
             constr_names=constr_names,
             config=cfg,
-            relax=False,
+            relax=True,
             obj_offset=0.0,
             name="master",
         )
@@ -137,6 +150,7 @@ class MasterProblem:
             n_subproblems=n_subp,
             num_mov=m_data.num_mov,
             mov_names=m_data.var_names_mov,
+            mov_vtypes=m_data.vtypes_mov,
             verbose=cfg.verbose,
         )
 
@@ -221,13 +235,23 @@ class MasterProblem:
         return self.solver.get_primal()
 
     def convert_betas_to_binary(self) -> None:
-        """Converts all extreme-point weight variables to binary in batch."""
+        """Converts extreme-point weights to binary and restores MOV types."""
         point_cols = np.array(
             [bc.col_idx for bc in self.beta_columns if not bc.is_ray],
             dtype=np.int32,
         )
         if point_cols.size > 0:
             self.solver.set_var_types(point_cols, ["B"] * int(point_cols.size))
+
+        # Restore original binary/integer types on any master-only variables
+        # that were relaxed during LP column generation.
+        if self.num_mov > 0:
+            int_mov_idx = np.flatnonzero(self.mov_vtypes != "C").astype(
+                np.int32
+            )
+            if int_mov_idx.size > 0:
+                int_mov_types = [str(self.mov_vtypes[i]) for i in int_mov_idx]
+                self.solver.set_var_types(int_mov_idx, int_mov_types)
 
     def fix_rounded_betas(self, threshold: float = 0.5) -> None:
         """Converts betas to binary and fixes the largest beta > threshold to 1.
