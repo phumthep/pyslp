@@ -1,4 +1,4 @@
-﻿"""Typed configuration dataclasses for solvers and Dantzig-Wolfe."""
+"""Typed configuration dataclasses for solvers and Dantzig-Wolfe."""
 
 from __future__ import annotations
 
@@ -7,8 +7,12 @@ from pathlib import Path
 from typing import Literal
 
 SolverBackendName = Literal["highs", "gurobi"]
+LRStepRule = Literal["polyak", "diminishing", "normalized"]
 
 _VALID_BACKENDS: frozenset[str] = frozenset({"highs", "gurobi"})
+_VALID_STEP_RULES: frozenset[str] = frozenset(
+    {"polyak", "diminishing", "normalized"}
+)
 
 
 def get_project_root() -> Path:
@@ -120,5 +124,97 @@ class DWConfig:
             )
 
     def replace(self, **kwargs: object) -> DWConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class LRConfig:
+    """Configuration options for Lagrangian Relaxation subgradient ascent.
+
+    Attributes:
+        max_iter: Maximum number of dual iterations (>= 1).
+        step_rule: Step-size schedule: ``"polyak"``, ``"diminishing"``, or
+            ``"normalized"``.
+        step_scale: Initial Polyak scaling parameter ``alpha_0`` (typically in
+            ``(0, 2]``) or numerator ``a`` for diminishing/normalized rules
+            (> 0).
+        step_decay_offset: Denominator offset ``b`` in ``a / (b + c * k)``
+            (> 0).
+        step_decay_rate: Denominator slope ``c`` in ``a / (b + c * k)`` (>= 0).
+        halve_patience: Consecutive non-improving iterations before halving
+            the Polyak scaling parameter (>= 1).
+        min_step_scale: Termination threshold for the Polyak scaling parameter
+            (> 0).
+        gap_tol: Relative dual-to-primal gap stopping tolerance in percent when
+            a finite upper bound is available (>= 0).
+        grad_tol: Subgradient Euclidean norm stopping tolerance (>= 0).
+        deflection: Whether to use Camerini-Fratta-Maffioli (CFM) deflected
+            subgradients to reduce dual zigzagging.
+        upper_bound: Optional known primal upper bound for Polyak step sizes.
+        relax_subproblems: Whether to relax subproblem integrality constraints.
+        parallel_subproblems: Whether to solve independent subproblems
+            concurrently using a thread pool.
+        max_workers: Optional worker thread cap when parallel_subproblems is
+            True.
+        verbose: Whether to print per-iteration Lagrangian Relaxation logs.
+        subproblem: Solver configuration for the Lagrangian subproblems.
+    """
+
+    max_iter: int = 200
+    step_rule: LRStepRule = "polyak"
+    step_scale: float = 2.0
+    step_decay_offset: float = 1.0
+    step_decay_rate: float = 0.1
+    halve_patience: int = 10
+    min_step_scale: float = 1e-4
+    gap_tol: float = 1e-4
+    grad_tol: float = 1e-6
+    deflection: bool = False
+    upper_bound: float | None = None
+    relax_subproblems: bool = False
+    parallel_subproblems: bool = False
+    max_workers: int | None = None
+    verbose: bool = False
+    subproblem: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=True)
+    )
+
+    def __post_init__(self) -> None:
+        if self.max_iter < 1:
+            raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
+        if self.step_rule not in _VALID_STEP_RULES:
+            raise ValueError(
+                f"Unsupported step_rule {self.step_rule!r}. "
+                f"Expected one of {sorted(_VALID_STEP_RULES)}."
+            )
+        if self.step_scale <= 0.0:
+            raise ValueError(f"step_scale must be > 0, got {self.step_scale}.")
+        if self.step_decay_offset <= 0.0:
+            raise ValueError(
+                f"step_decay_offset must be > 0, got {self.step_decay_offset}."
+            )
+        if self.step_decay_rate < 0.0:
+            raise ValueError(
+                f"step_decay_rate must be >= 0, got {self.step_decay_rate}."
+            )
+        if self.halve_patience < 1:
+            raise ValueError(
+                f"halve_patience must be >= 1, got {self.halve_patience}."
+            )
+        if self.min_step_scale <= 0.0:
+            raise ValueError(
+                f"min_step_scale must be > 0, got {self.min_step_scale}."
+            )
+        if self.gap_tol < 0.0:
+            raise ValueError(f"gap_tol must be >= 0, got {self.gap_tol}.")
+        if self.grad_tol < 0.0:
+            raise ValueError(f"grad_tol must be >= 0, got {self.grad_tol}.")
+        if self.max_workers is not None and self.max_workers < 1:
+            raise ValueError(
+                f"max_workers must be >= 1, got {self.max_workers}."
+            )
+
+    def replace(self, **kwargs: object) -> LRConfig:
         """Returns a copy of this configuration with selected fields updated."""
         return replace(self, **kwargs)

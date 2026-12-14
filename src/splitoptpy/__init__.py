@@ -1,7 +1,8 @@
 """SplitOptPy: Splitting and decomposition for large-scale optimization."""
 
-from splitoptpy.config import DWConfig, SolverConfig
+from splitoptpy.config import DWConfig, LRConfig, SolverConfig
 from splitoptpy.dw import DantzigWolfe, DWResult
+from splitoptpy.lr import LagrangianRelaxation, LRResult
 from splitoptpy.optim import (
     GurobiBackend,
     HighsBackend,
@@ -28,6 +29,9 @@ __all__ = [
     "DantzigWolfe",
     "GurobiBackend",
     "HighsBackend",
+    "LRConfig",
+    "LRResult",
+    "LagrangianRelaxation",
     "LinearProgram",
     "MasterData",
     "OptProblem",

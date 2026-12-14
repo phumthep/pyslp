@@ -12,6 +12,11 @@ Splitting and decomposition methods for large-scale optimization in Python, desi
   - Optional **threaded parallel subproblem solves** (`parallel_subproblems=True`).
   - Fast `O(nnz)` MPS + GCG DEC parsing (`parse_mps_dec`) using HiGHS or Gurobi.
 
+- **Lagrangian Relaxation (LR):**
+  - Dualizes master coupling constraints (`<=`, `>=`, `=`) with automatic sign projection and unbounded-ray repair (for both subproblems and master-only variables).
+  - Supports **Polyak**, **diminishing**, and **normalized** step-size rules, optional **Camerini-Fratta-Maffioli (CFM) deflected subgradients**, ergodic primal averaging, and threaded parallel subproblem solves.
+  - Shares the exact same sparse `DWProblem` and `SolverBackend` abstractions as Dantzig-Wolfe for direct apples-to-apples algorithm comparison.
+
 ## Installation (with `uv`)
 
 ```bash
