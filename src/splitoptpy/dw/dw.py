@@ -95,6 +95,7 @@ class DantzigWolfe:
         self._block_var_offsets: list[tuple[int, int]] = []
         self._var_names: tuple[str, ...] = ()
         self._a_mov_t: sp.csr_matrix | None = None
+        self._owns_master: bool = True
         self._owns_subproblems: bool = True
         self._init_duals: np.ndarray | None = None
         self.last_lambdas: np.ndarray | None = None
@@ -110,6 +111,7 @@ class DantzigWolfe:
         self,
         dw_problem: DWProblem,
         *,
+        master_problem: MasterProblem | None = None,
         subproblems: Subproblems | None = None,
         seed_proposals: Sequence[tuple[Proposal, ProposalPQ]] | None = None,
         init_duals: np.ndarray | None = None,
@@ -118,6 +120,10 @@ class DantzigWolfe:
 
         Args:
             dw_problem: Sparse decomposed problem.
+            master_problem: Optional externally-owned ``MasterProblem`` whose
+                row/MOV LP skeleton is reused across nodes (e.g., in
+                Branch-and-Price after ``reset_betas()``). When supplied,
+                ``close()`` leaves it open for the caller to manage.
             subproblems: Optional externally-owned ``Subproblems`` collection
                 to reuse across nodes (e.g., in Branch-and-Price). When
                 supplied, ``close()`` leaves these subproblems open for the
@@ -136,6 +142,7 @@ class DantzigWolfe:
         self._dw_problem = dw_problem
         self._obj_offset = dw_problem.obj_offset
         self._var_names = dw_problem.var_names
+        self._owns_master = master_problem is None
         self._owns_subproblems = subproblems is None
         self._init_duals = (
             self._project_master_duals(init_duals)
@@ -163,9 +170,12 @@ class DantzigWolfe:
             master_size=dw_problem.master_size,
             verbose=self.config.verbose,
         )
-        self.master_problem = MasterProblem.from_dw_problem(
-            dw_problem, config=self.config.master
-        )
+        if master_problem is not None:
+            self.master_problem = master_problem
+        else:
+            self.master_problem = MasterProblem.from_dw_problem(
+                dw_problem, config=self.config.master
+            )
         self.bundle_master = (
             ProximalBundleMaster.from_dw_problem(dw_problem, config=self.config)
             if self.config.master_method == "bundle"
@@ -1268,7 +1278,8 @@ class DantzigWolfe:
     def close(self) -> None:
         """Releases master, bundle dual, and subproblem solver resources."""
         if self.master_problem is not None:
-            self.master_problem.close()
+            if self._owns_master:
+                self.master_problem.close()
             self.master_problem = None
         if self.bundle_master is not None:
             self.bundle_master.close()

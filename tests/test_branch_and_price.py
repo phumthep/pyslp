@@ -413,3 +413,32 @@ def test_branch_and_price_restores_persistent_subproblem_bounds() -> None:
     for b, lb0, ub0 in zip(dw.blocks, orig_lbs, orig_ubs, strict=True):
         np.testing.assert_array_equal(b.lb, lb0)
         np.testing.assert_array_equal(b.ub, ub0)
+
+
+def test_persistent_master_reset_after_binary_heur_and_mov_branch() -> None:
+    lp, dw = _build_integer_mov_dw_mip()
+    mono_obj, _ = _solve_monolithic(lp)
+
+    cfg = BranchAndPriceConfig(
+        dw=DWConfig(max_iter=100, stabilization_alpha=0.2),
+        heuristic_freq=1,  # Trigger binary-RMP MIP transition on every node
+        branch_mov_first=True,
+        max_nodes=100,
+    )
+    with BranchAndPrice(cfg) as bnp:
+        bnp.fit(dw)
+        master_id = id(bnp._master_problem)
+        res1 = bnp.solve()
+        # Master skeleton object is reused and reset to pure MOV columns only.
+        assert id(bnp._master_problem) == master_id
+        assert bnp._master_problem is not None
+        assert bnp._master_problem.solver.num_vars == dw.master.num_mov
+        assert not bnp._master_problem.beta_columns
+        # Second solve on the same fitted persistent master + subproblems
+        # reproduces exact optimality cleanly.
+        res2 = bnp.solve()
+
+    assert res1.status == SolveStatus.OPTIMAL
+    assert res2.status == SolveStatus.OPTIMAL
+    assert res1.objval == pytest.approx(mono_obj, abs=1e-5)
+    assert res2.objval == pytest.approx(mono_obj, abs=1e-5)

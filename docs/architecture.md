@@ -55,7 +55,7 @@ Key memory properties:
 2. **No monolithic retention:** `parse_mps_dec` frees both the solver's MPS reader and the intermediate `LinearProgram` as soon as `DWProblem` is constructed.
 3. **No duplicate subproblem matrices:** `DWRecord` does not copy `c_j` or `A_master_j`; projections are computed from `Subproblem.block` directly.
 4. **Explicit native cleanup:** `SolverBackend`, `MasterProblem`, `Subproblems`, `DantzigWolfe`, and `BranchAndPrice` all provide `.close()` (and context manager support) to release C/C++ solver memory promptly.
-5. **Memory-bounded Branch-and-Price:** Open tree nodes store only compact variable-bound deltas, one persistent `Subproblems` collection is reused via in-place `set_var_bounds()`, per-node masters are closed immediately, and global column reuse is capped by `BranchAndPriceConfig.max_pool_size` (with optional depth-first plunging via `max_open_nodes`).
+5. **Memory-bounded Branch-and-Price:** Open tree nodes store only compact variable-bound deltas; one persistent `MasterProblem` LP skeleton (preserving MOV columns and simplex basis via `reset_betas()`) and one persistent `Subproblems` collection are reused across all nodes via in-place `set_var_bounds()`; per-node bundle QP solvers are closed immediately; and global column reuse is capped by `BranchAndPriceConfig.max_pool_size` (with optional depth-first plunging via `max_open_nodes`).
 
 ---
 

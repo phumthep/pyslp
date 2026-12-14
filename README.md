@@ -14,7 +14,7 @@ Splitting and decomposition methods for large-scale optimization in Python, desi
 
 - **Original-Space Branch-and-Price (`BranchAndPrice`):**
   - Exact MILP tree search combining Dantzig-Wolfe column generation (`simplex` or `bundle`) with original-space branching on block and MOV integer variables (`best_first`, `depth_first`, `hybrid`).
-  - Memory-bounded design using delta-only tree nodes, persistent subproblems (`set_var_bounds`), FIFO-capped sparse column pool reuse (`max_pool_size`), and depth-first plunging (`max_open_nodes`).
+  - Memory-bounded design using delta-only tree nodes, persistent `MasterProblem` LP skeleton (`reset_betas()`) and persistent `Subproblems` (`set_var_bounds()`), FIFO-capped sparse column pool reuse (`max_pool_size`), and depth-first plunging (`max_open_nodes`).
 
 - **Lagrangian Relaxation (`LagrangianRelaxation`, `SurrogateLagrangianRelaxation`, `CuttingPlaneLR`):**
   - Dualizes only coupling master constraints (`<=`, `>=`, `=`), keeping pure master-only constraints primal-feasible inside a dedicated MOV subproblem.
@@ -76,41 +76,41 @@ On strongly correlated multi-block binary knapsack MILPs (`generate_coupled_knap
 
 | Instance (`blocks × vars`) | Method | Iters | Certified Dual LB | Feasible Integer UB | Wall Time |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`12 × 8`** (`96` binaries, `LP = -1,672.03`) | Monolithic HiGHS MIP | — | `-1,643.96` | `-1,643.96` *(opt)* | `5.57 s` |
-| | **DW Proximal Bundle** (`master_method="bundle"`) | 7 | **`-1,647.35`** *(0.000% dual gap)* | — | **`0.40 s`** (**14× faster**) |
-| | **DW Simplex** (Wentges `alpha=0.2`) | 8 | **`-1,647.35`** *(0.000% dual gap)* | — | **`0.53 s`** (**10× faster**) |
-| | **Multi-Cut `CuttingPlaneLR`** (`heuristic_freq=5`) | 7 | **`-1,647.35`** *(0.000% dual gap)* | **`-1,642.08`** *(0.32% gap)* | **`0.69 s`** (**8× faster**) |
-| | **LR Polyak + CFM** (`heuristic_freq=5`) | 40 | `-1,647.53` | **`-1,643.61`** *(0.02% from opt)* | `6.08 s` |
-| **`20 × 10`** (`200` binaries, `LP = -3,640.10`) | Monolithic HiGHS MIP (`10s` cap) | — | `-3,609.41` | `-3,606.66` *(time limit)* | `10.01 s` |
-| | **DW Proximal Bundle** (`master_method="bundle"`) | 7 | **`-3,609.78`** *(0.0001% dual gap)* | — | **`0.83 s`** (**>12× faster**) |
-| | **DW Simplex** (Wentges `alpha=0.2`) | 8 | **`-3,609.77`** *(0.0000% dual gap)* | — | **`1.05 s`** (**>9× faster**) |
-| | **Multi-Cut `CuttingPlaneLR`** (`heuristic_freq=5`) | 7 | **`-3,609.78`** *(0.0002% dual gap)* | **`-3,606.83`** *(beats mono UB!)* | **`1.97 s`** (**>5× faster**) |
-| | **LR Polyak + CFM** (`heuristic_freq=5`) | 40 | `-3,610.15` | **`-3,607.06`** *(beats mono UB!)* | `17.13 s` |
+| **`12 × 8`** (`96` binaries, `LP = -1,672.03`) | Monolithic HiGHS MIP | — | `-1,643.96` | `-1,643.96` *(opt)* | `5.25 s` |
+| | **DW Proximal Bundle** (`master_method="bundle"`) | 7 | **`-1,647.35`** *(0.000% dual gap)* | — | **`0.38 s`** (**13.8× faster**) |
+| | **DW Simplex** (Wentges `alpha=0.2`) | 8 | **`-1,647.35`** *(0.000% dual gap)* | — | **`0.49 s`** (**10.7× faster**) |
+| | **Multi-Cut `CuttingPlaneLR`** (`heuristic_freq=5`) | 7 | **`-1,647.35`** *(0.000% dual gap)* | **`-1,642.08`** *(0.32% gap)* | **`0.65 s`** (**8.1× faster**) |
+| | **LR Polyak + CFM** (`heuristic_freq=5`) | 40 | `-1,647.53` | **`-1,643.61`** *(0.02% from opt)* | `5.64 s` |
+| **`20 × 10`** (`200` binaries, `LP = -3,640.10`) | Monolithic HiGHS MIP (`10s` cap) | — | `-3,609.41` | `-3,606.66` *(time limit)* | `10.02 s` |
+| | **DW Proximal Bundle** (`master_method="bundle"`) | 7 | **`-3,609.78`** *(0.0001% dual gap)* | — | **`0.74 s`** (**>13× faster**) |
+| | **DW Simplex** (Wentges `alpha=0.2`) | 8 | **`-3,609.77`** *(0.0000% dual gap)* | — | **`0.92 s`** (**>10× faster**) |
+| | **Multi-Cut `CuttingPlaneLR`** (`heuristic_freq=5`) | 7 | **`-3,609.78`** *(0.0002% dual gap)* | **`-3,606.83`** *(beats mono UB!)* | **`1.77 s`** (**>5.6× faster**) |
+| | **LR Polyak + CFM** (`heuristic_freq=5`) | 40 | `-3,610.15` | **`-3,607.06`** *(beats mono UB!)* | `16.22 s` |
 
 ### 2. Generalized Assignment Problem MILPs (`DW Bundle`, `CuttingPlaneLR`, and `SurrogateLagrangianRelaxation`)
 
-On Type-D Generalized Assignment Problem (GAP) benchmarks (`generate_gap_milp`: machine-capacity knapsack blocks coupled by `sum_m x_{m,j} = 1` job assignment equalities), convex-hull masters close **78%–85%** of the LP-to-MIP integrality gap in ~30 iterations, while `SLBLR` updates duals after solving only **one machine subproblem per iteration** (~`28 ms/iter`) with zero master LP/QP overhead.
+On Type-D Generalized Assignment Problem (GAP) benchmarks (`generate_gap_milp`: machine-capacity knapsack blocks coupled by `sum_m x_{m,j} = 1` job assignment equalities), convex-hull masters close **78%–85%** of the LP-to-MIP integrality gap in ~30 iterations, while `SLBLR` updates duals after solving only **one machine subproblem per iteration** (~`25 ms/iter`) with zero master LP/QP overhead.
 
 | Instance (`machines × jobs`) | Method | Iters | Certified Dual LB | Feasible Integer UB | Wall Time |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **GAP `5 × 25`** (`LP = 1,144.89`) | Monolithic HiGHS MIP | — | `1,170.00` | `1,170.00` *(opt)* | `3.88 s` |
-| | **DW Proximal Bundle** | 30 | **`1,164.40`** *(78% gap closed)* | — | **`2.54 s`** |
-| | **Multi-Cut `CuttingPlaneLR`** | 30 | **`1,164.40`** | — | `3.11 s` |
-| | **`SLBLR`** (`heuristic_freq=10`) | 80 | `1,085.98` | `1,287.00` | `3.19 s` |
-| **GAP `8 × 35`** (`LP = 1,752.41`) | Monolithic HiGHS MIP (`10s` cap) | — | `1,793.00` | `1,795.00` *(time limit)* | `10.01 s` |
-| | **DW Proximal Bundle** | 31 | **`1,788.65`** *(85% gap closed)* | — | **`4.62 s`** (**>2× faster**) |
-| | **Multi-Cut `CuttingPlaneLR`** | 33 | **`1,788.52`** | — | `7.96 s` |
-| | **`SLBLR`** (`heuristic_freq=10`) | 80 | `1,598.58` | `1,974.50` | **`2.27 s`** (`28 ms/iter`) |
+| **GAP `5 × 25`** (`LP = 1,144.89`) | Monolithic HiGHS MIP | — | `1,170.00` | `1,170.00` *(opt)* | `3.63 s` |
+| | **DW Proximal Bundle** | 30 | **`1,164.40`** *(78% gap closed)* | — | **`2.41 s`** |
+| | **Multi-Cut `CuttingPlaneLR`** | 30 | **`1,164.40`** | — | `2.88 s` |
+| | **`SLBLR`** (`heuristic_freq=10`) | 80 | `1,085.98` | `1,287.00` | `3.02 s` |
+| **GAP `8 × 35`** (`LP = 1,752.41`) | Monolithic HiGHS MIP | — | `1,795.00` | `1,795.00` *(opt)* | `8.90 s` |
+| | **DW Proximal Bundle** | 31 | **`1,788.65`** *(85% gap closed)* | — | **`4.13 s`** (**2.2× faster**) |
+| | **Multi-Cut `CuttingPlaneLR`** | 33 | **`1,788.52`** | — | `7.50 s` |
+| | **`SLBLR`** (`heuristic_freq=10`) | 80 | `1,598.58` | `1,974.50` | **`1.97 s`** (`25 ms/iter`) |
 
 ### 3. Exact Global Optimality with Original-Space `BranchAndPrice`
 
-When the root Dantzig-Wolfe relaxation has fractional integer variables, `BranchAndPrice` (`node_selection="hybrid"`, Wentges `simplex` master, global column pool reuse) branches directly in original variable space to close the remaining integrality gap to certified global optimality matching monolithic HiGHS.
+When the root Dantzig-Wolfe relaxation has fractional integer variables, `BranchAndPrice` (`node_selection="hybrid"`, persistent Wentges `simplex` master LP skeleton, global column pool reuse) branches directly in original variable space to close the remaining integrality gap to certified global optimality matching monolithic HiGHS.
 
 | Instance (`generate_coupled_knapsack_milp`) | LP Relaxation | Monolithic MIP Opt | B&P Nodes (Pruned) | Unique Cols | B&P UB / LB | Final Gap | Wall Time |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`5 × 5`** (`m₀=2`, `seed=11`) | `-463.82` | `-442.0895` | 13 (7) | 22 | **`-442.0895` / `-442.0895`** | **`0.0000%`** | `0.75 s` |
-| **`6 × 6`** (`m₀=2`, `seed=42`) | `-689.83` | `-668.4973` | 25 (14) | 37 | **`-668.4973` / `-668.4973`** | **`0.0000%`** | `3.29 s` |
-| **`8 × 6`** (`m₀=3`, `seed=7`) | `-904.31` | `-879.2565` | 200 (78) | 64 | **`-879.2565`** / `-879.4888` | `0.0264%` | `11.01 s` |
+| **`5 × 5`** (`m₀=2`, `seed=11`) | `-463.82` | `-442.0895` | 13 (7) | 22 | **`-442.0895` / `-442.0895`** | **`0.0000%`** | `0.80 s` |
+| **`6 × 6`** (`m₀=2`, `seed=42`) | `-689.83` | `-668.4973` | 29 (16) | 39 | **`-668.4973` / `-668.4973`** | **`0.0000%`** | `4.02 s` |
+| **`8 × 6`** (`m₀=3`, `seed=7`) | `-904.31` | `-879.2565` | 200 (80) | 66 | **`-879.2565`** / `-879.4800` | `0.0254%` | `10.35 s` |
 
 ### 4. Sparse Block-Angular Continuous LP (`ADMM` vs. `DantzigWolfe`)
 
@@ -118,8 +118,8 @@ On block-angular continuous LPs with no master-only variables (`generate_random_
 
 | Method | Iterations | Objective Value | Relative Error | Wall Time (ms / iter) |
 | :--- | :---: | :---: | :---: | :---: |
-| **2-Block Sharing `ADMM`** (`over_relaxation=1.6`, adaptive $\rho$, 4 threads) | 200 | `-5,252.7333` | **`0.0079%`** | `0.75 s` (`3.8 ms/iter`) |
-| **Dantzig-Wolfe (`simplex`, Wentges `alpha=0.2`, 4 threads)** | 14 | **`-5,253.1504`** | **`0.0000%`** | `0.08 s` (`5.7 ms/iter`) |
+| **2-Block Sharing `ADMM`** (`over_relaxation=1.6`, adaptive $\rho$, 4 threads) | 200 | `-5,252.7333` | **`0.0079%`** | `0.83 s` (`4.2 ms/iter`) |
+| **Dantzig-Wolfe (`simplex`, Wentges `alpha=0.2`, 4 threads)** | 14 | **`-5,253.1504`** | **`0.0000%`** | `0.06 s` (`4.3 ms/iter`) |
 
 ### Algorithm Selection Guide
 

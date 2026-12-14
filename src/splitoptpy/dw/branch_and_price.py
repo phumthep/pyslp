@@ -14,9 +14,12 @@ the master LP/QP.
 Memory-bounded architecture (designed for large block-angular instances):
   - Open tree nodes store only compact variable-bound deltas relative to the
     root problem (never full matrix copies or solver clones).
-  - One persistent set of ``Subproblems`` backends is reused across the entire
-    tree via in-place ``set_var_bounds()`` apply/restore.
-  - Per-node master LP/QP solvers are closed immediately after each node.
+  - One persistent set of ``Subproblems`` backends and one persistent
+    ``MasterProblem`` LP skeleton (keeping master rows, convexity rows, MOV
+    columns, and the MOV simplex basis alive across nodes) are reused across
+    the entire tree via in-place ``set_var_bounds()`` and ``reset_betas()``.
+  - Per-node proximal bundle QP solvers (when ``master_method="bundle"``) are
+    closed immediately after each node.
   - A sparse, deduplicated global column pool (capped by ``max_pool_size``)
     warm-starts child nodes with all bound-compatible extreme points and rays.
   - Optional depth-first plunging (``max_open_nodes``) prevents unbounded open
@@ -35,6 +38,7 @@ import pandas as pd
 
 from splitoptpy.config import BranchAndPriceConfig, DWConfig
 from splitoptpy.dw.dw import DantzigWolfe, DWResult, InfeasibleProblemError
+from splitoptpy.dw.master import MasterProblem
 from splitoptpy.dw.record import ProposalPQ
 from splitoptpy.dw.subproblems import Subproblems
 from splitoptpy.heuristics import (
@@ -334,6 +338,7 @@ class BranchAndPrice:
             config if config is not None else BranchAndPriceConfig()
         )
         self._dw_problem: DWProblem | None = None
+        self._master_problem: MasterProblem | None = None
         self._subproblems: Subproblems | None = None
         # Precomputed integer variable descriptors for fast branching lookups:
         #   block ints: (global_idx, block_id, local_idx)
@@ -384,9 +389,13 @@ class BranchAndPrice:
             dtype=np.int32,
         )
 
-        # Build ONE persistent set of subproblem solvers reused across all
-        # nodes via in-place set_var_bounds() apply/restore.
+        # Build ONE persistent MasterProblem LP skeleton (preserving master
+        # rows, convexity rows, MOV columns, and MOV simplex basis across
+        # nodes via reset_betas()) and ONE persistent Subproblems collection.
         dw_cfg = self.config.dw
+        self._master_problem = MasterProblem.from_dw_problem(
+            dw_problem, config=dw_cfg.master
+        )
         self._subproblems = Subproblems.from_dw_problem(
             dw_problem,
             config=dw_cfg.subproblem,
@@ -396,14 +405,21 @@ class BranchAndPrice:
         )
         return self
 
-    def _require_fitted(self) -> tuple[DWProblem, Subproblems]:
-        if self._dw_problem is None or self._subproblems is None:
+    def _require_fitted(
+        self,
+    ) -> tuple[DWProblem, MasterProblem, Subproblems]:
+        if (
+            self._dw_problem is None
+            or self._master_problem is None
+            or self._subproblems is None
+        ):
             raise RuntimeError("Call fit(dw_problem) before solve().")
-        return self._dw_problem, self._subproblems
+        return self._dw_problem, self._master_problem, self._subproblems
 
     def _apply_and_solve_node(
         self,
         root_problem: DWProblem,
+        master_problem: MasterProblem,
         subproblems: Subproblems,
         node: _BnPNode,
         node_dw_cfg: DWConfig,
@@ -431,8 +447,10 @@ class BranchAndPrice:
         grouped = _group_block_bounds(node.block_bounds)
         node_problem = _build_node_problem(root_problem, node.mov_bounds)
 
-        # Apply tightened block bounds in-place on persistent subproblems.
+        # Apply tightened block and MOV bounds in-place on persistent solvers.
         applied_blocks: list[tuple[int, np.ndarray]] = []
+        applied_mov_idx: np.ndarray | None = None
+        orig_master_cfg = master_problem.solver.config
         try:
             for bid, overrides in grouped.items():
                 idx_arr = np.fromiter(
@@ -453,6 +471,26 @@ class BranchAndPrice:
                 subproblems.items[bid].set_var_bounds(idx_arr, lb_arr, ub_arr)
                 applied_blocks.append((bid, idx_arr))
 
+            if node.mov_bounds:
+                applied_mov_idx = np.fromiter(
+                    (i for i, _, _ in node.mov_bounds),
+                    dtype=np.int32,
+                    count=len(node.mov_bounds),
+                )
+                mov_lb = np.fromiter(
+                    (lo for _, lo, _ in node.mov_bounds),
+                    dtype=np.float64,
+                    count=len(node.mov_bounds),
+                )
+                mov_ub = np.fromiter(
+                    (hi for _, _, hi in node.mov_bounds),
+                    dtype=np.float64,
+                    count=len(node.mov_bounds),
+                )
+                master_problem.solver.set_var_bounds(
+                    applied_mov_idx, mov_lb, mov_ub
+                )
+
             seed_cols = (
                 pool.filter_for_node(grouped)
                 if self.config.reuse_columns
@@ -464,6 +502,7 @@ class BranchAndPrice:
             try:
                 dw.fit(
                     node_problem,
+                    master_problem=master_problem,
                     subproblems=subproblems,
                     seed_proposals=seed_cols if seed_cols else None,
                     init_duals=node.parent_duals,
@@ -471,7 +510,7 @@ class BranchAndPrice:
                 dw_res = dw.solve()
 
                 # Harvest every column present in this node's master/pool into
-                # the global column pool BEFORE closing or mutating the RMP.
+                # the global column pool BEFORE resetting or mutating the RMP.
                 if (
                     self.config.reuse_columns
                     and dw.master_problem is not None
@@ -497,7 +536,7 @@ class BranchAndPrice:
                 )
 
                 # Optionally run fast restricted-binary RMP heuristic on the
-                # already-built RMP before closing it.
+                # already-built RMP before resetting its beta columns.
                 if (
                     run_heuristic
                     and remaining_time > 0.5
@@ -507,9 +546,7 @@ class BranchAndPrice:
                     if dw.master_problem is not None:
                         heur_tl = min(10.0, max(1.0, remaining_time * 0.25))
                         dw.master_problem.solver.config = (
-                            dw.master_problem.solver.config.replace(
-                                timelimit=heur_tl
-                            )
+                            orig_master_cfg.replace(timelimit=heur_tl)
                         )
                     bin_obj = dw.reoptimize_with_binary_weights()
                     if bin_obj is not None and np.isfinite(bin_obj):
@@ -560,17 +597,25 @@ class BranchAndPrice:
                 # Phase I hit max_iter without proving infeasibility.
                 return None, None, None, False
             finally:
-                # Immediately free the per-node RMP / bundle C++ solver memory
-                # (persistent subproblems remain open because dw does not own
-                # them).
+                # Close any per-node bundle QP solver (persistent master and
+                # subproblems stay open because dw does not own them).
                 dw.close()
+                master_problem.solver.config = orig_master_cfg
+                master_problem.reset_betas()
         finally:
-            # Always restore persistent subproblems back to root variable
-            # bounds even on infeasibility or exceptions.
+            # Always restore persistent subproblems and MOV bounds back to
+            # root variable bounds even on infeasibility or exceptions.
             for bid, idx_arr in applied_blocks:
                 block = root_problem.blocks[bid]
                 subproblems.items[bid].set_var_bounds(
                     idx_arr, block.lb[idx_arr], block.ub[idx_arr]
+                )
+            if applied_mov_idx is not None:
+                m_root = root_problem.master
+                master_problem.solver.set_var_bounds(
+                    applied_mov_idx,
+                    m_root.lb_mov[applied_mov_idx],
+                    m_root.ub_mov[applied_mov_idx],
                 )
 
     def _snap_integers(self, x: np.ndarray) -> np.ndarray:
@@ -632,6 +677,7 @@ class BranchAndPrice:
     def _solve_pure_lp(
         self,
         root_problem: DWProblem,
+        master_problem: MasterProblem,
         subproblems: Subproblems,
         node_dw_cfg: DWConfig,
         t0: float,
@@ -639,7 +685,11 @@ class BranchAndPrice:
         """Fast path for pure continuous LPs: single root DW solve, no tree."""
         dw = DantzigWolfe(node_dw_cfg)
         try:
-            dw.fit(root_problem, subproblems=subproblems)
+            dw.fit(
+                root_problem,
+                master_problem=master_problem,
+                subproblems=subproblems,
+            )
             dw_res = dw.solve()
             cols = (
                 len(dw.master_problem._active_pqs)
@@ -674,6 +724,7 @@ class BranchAndPrice:
             )
         finally:
             dw.close()
+            master_problem.reset_betas()
 
     def solve(self) -> BranchAndPriceResult:
         """Executes the original-space Branch-and-Price tree search.
@@ -682,7 +733,7 @@ class BranchAndPrice:
             ``BranchAndPriceResult`` containing the certified global lower
             bound, best integer-feasible solution, and tree statistics.
         """
-        root_problem, subproblems = self._require_fitted()
+        root_problem, master_problem, subproblems = self._require_fitted()
         t0 = time.perf_counter()
         cfg = self.config
 
@@ -693,7 +744,7 @@ class BranchAndPrice:
         # Pure LP fast path: zero tree/heuristic overhead.
         if self._all_int_global_idx.size == 0:
             return self._solve_pure_lp(
-                root_problem, subproblems, node_dw_cfg, t0
+                root_problem, master_problem, subproblems, node_dw_cfg, t0
             )
 
         pool = _GlobalColumnPool(
@@ -800,6 +851,7 @@ class BranchAndPrice:
             dw_res, final_duals, heur_inc, is_infeas = (
                 self._apply_and_solve_node(
                     root_problem=root_problem,
+                    master_problem=master_problem,
                     subproblems=subproblems,
                     node=node,
                     node_dw_cfg=node_dw_cfg,
@@ -1035,7 +1087,10 @@ class BranchAndPrice:
         )
 
     def close(self) -> None:
-        """Releases persistent subproblem solver resources."""
+        """Releases persistent master and subproblem solver resources."""
+        if self._master_problem is not None:
+            self._master_problem.close()
+            self._master_problem = None
         if self._subproblems is not None:
             self._subproblems.close()
             self._subproblems = None

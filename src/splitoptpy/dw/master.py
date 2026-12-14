@@ -467,6 +467,40 @@ class MasterProblem:
             vals_arr = np.ones(idx_arr.size, dtype=np.float64)
             self.solver.fix_vars(idx_arr, vals_arr)
 
+    def reset_betas(self) -> None:
+        """Deletes all beta columns while preserving the MOV LP skeleton.
+
+        Used by Branch-and-Price to reuse a single ``MasterProblem`` solver
+        across tree nodes: the master coupling rows, convexity rows, master-
+        only variable (MOV) columns, and HiGHS/Gurobi MOV simplex basis stay
+        intact while all node-specific ``beta`` columns are cleared. Any MOVs
+        restored to integer during a binary-RMP heuristic are also relaxed
+        back to continuous ``'C'`` so the next node starts as a pure LP.
+        """
+        n_total = self.solver.num_vars
+        if n_total > self.num_mov:
+            beta_idx = np.arange(self.num_mov, n_total, dtype=np.int32)
+            self.solver.delete_columns(beta_idx)
+
+        if self.num_mov > 0:
+            int_mov_idx = np.flatnonzero(self.mov_vtypes != "C").astype(
+                np.int32
+            )
+            if int_mov_idx.size > 0:
+                self.solver.set_var_types(
+                    int_mov_idx, ["C"] * int(int_mov_idx.size)
+                )
+
+        self.beta_columns.clear()
+        self._active_pqs.clear()
+        self._col_ages.clear()
+        self.inactive_columns.clear()
+        self.phase = 1
+        self.status = SolveStatus.OTHER
+        self.objval = None
+        self.runtimes.clear()
+        self.itercounts.clear()
+
     def close(self) -> None:
         """Releases native solver resources."""
         self.solver.close()
