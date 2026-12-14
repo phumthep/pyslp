@@ -12,8 +12,12 @@ import scipy.sparse as sp
 from splitoptpy.config import DWConfig
 from splitoptpy.dw.bundle import ProximalBundleMaster
 from splitoptpy.dw.master import MasterProblem
-from splitoptpy.dw.record import DWRecord
+from splitoptpy.dw.record import DWRecord, ProposalPQ
 from splitoptpy.dw.subproblems import Subproblems
+from splitoptpy.heuristics import (
+    PrimalHeuristicResult,
+    recover_primal_by_repricing,
+)
 from splitoptpy.optim import Proposal, Solution, SolveStatus
 from splitoptpy.problem_class import DWProblem
 
@@ -316,6 +320,7 @@ class DantzigWolfe:
         solutions: list[Solution],
         lambdas_exact: np.ndarray,
         alphas_exact: np.ndarray,
+        store_non_entering: bool = False,
     ) -> tuple[int, float | None]:
         """Evaluates pricing solutions against exact RMP duals and stages cols.
 
@@ -325,6 +330,9 @@ class DantzigWolfe:
             solutions: Subproblem solutions aligned with ``subproblems.items``.
             lambdas_exact: Exact RMP master-constraint duals (or Farkas duals).
             alphas_exact: Exact RMP convexity duals (or Farkas duals).
+            store_non_entering: If True and ``pool_pricing`` is enabled, record
+                unique non-entering Phase II proposals into the master's
+                inactive pool so future iterations can restore them for free.
 
         Returns:
             Tuple ``(num_added, total_subp_dual_bound)``.
@@ -333,7 +341,7 @@ class DantzigWolfe:
             every subproblem is bounded with a finite dual bound; otherwise
             ``None``.
         """
-        _, subproblems, record = self._require_fitted()
+        master, subproblems, record = self._require_fitted()
         rc_tol = self.config.rc_tol
         num_added = 0
         total_subp_dual_bound = 0.0
@@ -397,6 +405,16 @@ class DantzigWolfe:
                         )
                         if record.add_proposal(prop, obj_coeff, q_master):
                             num_added += 1
+                    elif store_non_entering and self.config.pool_pricing:
+                        # Cache unique stabilized/non-entering proposals in the
+                        # inactive pool so future duals can restore them at
+                        # zero subproblem solve cost.
+                        prop = Proposal.from_solution(
+                            sol, dw_iter, subp.block_id
+                        )
+                        if record.add_proposal(prop, obj_coeff, q_master):
+                            pq: ProposalPQ = record.pending_pqs.pop()
+                            master.add_inactive_column(pq)
 
         return num_added, (
             total_subp_dual_bound if (phase == 2 and all_bounded) else None
@@ -776,6 +794,12 @@ class DantzigWolfe:
             if self.phase == 1:
                 if dw_iter == cfg.max_iter:
                     break
+                if cfg.pool_pricing and master.inactive_columns:
+                    restored = master.restore_columns(
+                        1, lambdas, alphas, rc_tol=cfg.rc_tol
+                    )
+                    if restored > 0:
+                        continue
                 solutions = subproblems.update_and_solve(1, lambdas)
                 added, _ = self._stage_pricing_solutions(
                     dw_iter, 1, solutions, lambdas, alphas
@@ -815,6 +839,29 @@ class DantzigWolfe:
                     print(f"Terminate DW: Reached max_iter={cfg.max_iter}.")
                 break
 
+            # Column pool management: prune aged-out non-basic columns, then
+            # try restoring negatively-priced inactive pool columns before
+            # invoking the subproblem solvers.
+            if cfg.col_age_limit is not None:
+                master.reduce_columns(
+                    age_limit=cfg.col_age_limit,
+                    dual_bound=(
+                        best_dual_bound
+                        if np.isfinite(best_dual_bound)
+                        else None
+                    ),
+                )
+            if cfg.pool_pricing and master.inactive_columns:
+                restored = master.restore_columns(
+                    2, lambdas, alphas, rc_tol=cfg.rc_tol
+                )
+                if restored > 0:
+                    if cfg.verbose:
+                        print(
+                            f"DW Pool: Restored {restored} inactive column(s)."
+                        )
+                    continue
+
             # Optional Wentges dual stabilization with serious-step center
             # updates and exact misprice fallback.
             used_exact_duals = True
@@ -829,7 +876,12 @@ class DantzigWolfe:
 
             solutions = subproblems.update_and_solve(2, pricing_lambdas)
             added, total_subp_db = self._stage_pricing_solutions(
-                dw_iter, 2, solutions, lambdas, alphas
+                dw_iter,
+                2,
+                solutions,
+                lambdas,
+                alphas,
+                store_non_entering=not used_exact_duals,
             )
             iter_dual_bound = self._compute_dual_bound(
                 used_exact_duals=used_exact_duals,
@@ -1010,6 +1062,42 @@ class DantzigWolfe:
         if sol.objval is None:
             return None
         return sol.objval + self._obj_offset
+
+    def reoptimize_with_repricing_rounding(
+        self,
+        max_iter: int = 50,
+        fallback_partial_mip: bool = True,
+        timelimit: float = 10.0,
+    ) -> PrimalHeuristicResult:
+        """Recovers an integer primal via original-space rounding + re-pricing.
+
+        Unlike ``reoptimize_with_binary_weights`` (which freezes the generated
+        column pool), this heuristic rounds fractional integer variables in
+        original variable space, pushes those fixings into the subproblems, and
+        runs a fast LP column-generation pass to generate missing continuous
+        completions (with an optional partial-fixing MIP fallback).
+
+        Args:
+            max_iter: Maximum CG iterations for the re-pricing pass.
+            fallback_partial_mip: Whether to fall back to a partial-fixing
+                sub-MIP if full rounding renders the problem infeasible.
+            timelimit: Wall-clock time limit in seconds for fallback MIP solve.
+
+        Returns:
+            ``PrimalHeuristicResult`` containing the recovered integer primal
+            solution if one was found.
+        """
+        self._require_fitted()
+        assert self._dw_problem is not None
+        x_ref = self._reconstruct_primal()
+        return recover_primal_by_repricing(
+            dw_problem=self._dw_problem,
+            x_ref=x_ref,
+            solver_config=self.config.master,
+            max_iter=max_iter,
+            fallback_partial_mip=fallback_partial_mip,
+            timelimit=timelimit,
+        )
 
     def get_runtimes_dict(self) -> dict[int | str, list[float]]:
         """Returns per-iteration runtimes keyed by block ID or 'master'."""

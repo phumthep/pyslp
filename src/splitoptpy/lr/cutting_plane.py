@@ -27,6 +27,7 @@ import scipy.sparse as sp
 
 from splitoptpy.config import CuttingPlaneLRConfig
 from splitoptpy.dw.subproblems import Subproblems
+from splitoptpy.heuristics import ProposalPoolCollector
 from splitoptpy.lr.lr import (
     _compute_dual_bounds,
     _is_master_feasible,
@@ -914,6 +915,13 @@ class CuttingPlaneLR:
 
         ergodic_sum = x_init.copy()
         ergodic_count = 1
+        proposal_pool = (
+            ProposalPoolCollector(dw_problem.n_subproblems)
+            if cfg.heuristic_freq > 0
+            else None
+        )
+        if proposal_pool is not None:
+            proposal_pool.record_full(x_init, self._block_var_offsets)
 
         dual_history: list[float] = [init_dual_cert]
         best_dual_history: list[float] = [best_dual]
@@ -1025,6 +1033,23 @@ class CuttingPlaneLR:
                 ):
                     best_ub = orig_obj
                     best_feasible_x = x_iter.copy()
+
+                if proposal_pool is not None:
+                    proposal_pool.record_full(x_iter, self._block_var_offsets)
+                    if cp_iter % cfg.heuristic_freq == 0:
+                        h_res = proposal_pool.run_heuristic(
+                            dw_problem=dw_problem,
+                            solver_config=cfg.subproblem,
+                            relax=cfg.relax_subproblems,
+                        )
+                        if (
+                            h_res.feasible
+                            and h_res.objval is not None
+                            and h_res.x is not None
+                            and (best_ub is None or h_res.objval < best_ub)
+                        ):
+                            best_ub = h_res.objval
+                            best_feasible_x = h_res.x.copy()
 
                 # Linearization error at the current stability center mu_hat:
                 #   e_lin = [L_prim(mu_k) + g(mu_k)^T (mu_hat - mu_k)] - best_lb
@@ -1149,6 +1174,25 @@ class CuttingPlaneLR:
             if best_ub is None or ergodic_obj < best_ub:
                 best_ub = ergodic_obj
                 best_feasible_x = x_ergodic.copy()
+
+        if (
+            proposal_pool is not None
+            and final_iter > 0
+            and final_iter % cfg.heuristic_freq != 0
+        ):
+            h_res = proposal_pool.run_heuristic(
+                dw_problem=dw_problem,
+                solver_config=cfg.subproblem,
+                relax=cfg.relax_subproblems,
+            )
+            if (
+                h_res.feasible
+                and h_res.objval is not None
+                and h_res.x is not None
+                and (best_ub is None or h_res.objval < best_ub)
+            ):
+                best_ub = h_res.objval
+                best_feasible_x = h_res.x.copy()
 
         dual_gap: float | None = None
         if np.isfinite(last_master_bound):

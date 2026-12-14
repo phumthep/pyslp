@@ -29,6 +29,7 @@ import scipy.sparse as sp
 
 from splitoptpy.config import SLBLRConfig
 from splitoptpy.dw.subproblems import Subproblems
+from splitoptpy.heuristics import ProposalPoolCollector
 from splitoptpy.lr.lr import (
     _compute_dual_bounds,
     _is_master_feasible,
@@ -1017,6 +1018,13 @@ class SurrogateLagrangianRelaxation:
 
             ergodic_sum = x_curr.copy()
             ergodic_count = 1
+            proposal_pool = (
+                ProposalPoolCollector(dw_problem.n_subproblems)
+                if cfg.heuristic_freq > 0
+                else None
+            )
+            if proposal_pool is not None:
+                proposal_pool.record_full(x_curr, self._block_var_offsets)
 
             # Phase 0 uses constant stepsize s^0 (auto-doubling if no
             # divergence occurs across warmup sweeps) until the first
@@ -1185,6 +1193,23 @@ class SurrogateLagrangianRelaxation:
                 ):
                     best_ub = total_orig_obj
                     best_feasible_x = x_curr.copy()
+
+                if proposal_pool is not None:
+                    proposal_pool.record_full(x_curr, self._block_var_offsets)
+                    if slblr_iter % cfg.heuristic_freq == 0:
+                        h_res = proposal_pool.run_heuristic(
+                            dw_problem=dw_problem,
+                            solver_config=cfg.subproblem,
+                            relax=cfg.relax_subproblems,
+                        )
+                        if (
+                            h_res.feasible
+                            and h_res.objval is not None
+                            and h_res.x is not None
+                            and (best_ub is None or h_res.objval < best_ub)
+                        ):
+                            best_ub = h_res.objval
+                            best_feasible_x = h_res.x.copy()
 
                 # Safeguard: if surrogate L^k >= q_bar (or very close) or
                 # g^k == 0, evaluate exact dual q(mu_c) to refresh x_curr.
@@ -1482,6 +1507,25 @@ class SurrogateLagrangianRelaxation:
             if best_ub is None or ergodic_obj < best_ub:
                 best_ub = ergodic_obj
                 best_feasible_x = x_ergodic.copy()
+
+        if (
+            proposal_pool is not None
+            and final_iter > 0
+            and final_iter % cfg.heuristic_freq != 0
+        ):
+            h_res = proposal_pool.run_heuristic(
+                dw_problem=dw_problem,
+                solver_config=cfg.subproblem,
+                relax=cfg.relax_subproblems,
+            )
+            if (
+                h_res.feasible
+                and h_res.objval is not None
+                and h_res.x is not None
+                and (best_ub is None or h_res.objval < best_ub)
+            ):
+                best_ub = h_res.objval
+                best_feasible_x = h_res.x.copy()
 
         gap: float | None = None
         if best_ub is not None and np.isfinite(best_ub):

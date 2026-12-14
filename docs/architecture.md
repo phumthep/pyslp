@@ -13,6 +13,7 @@ src/splitoptpy/
 ├── problem_class.py     # Sparse LinearProgram, MasterData, BlockData, DWProblem
 ├── parser.py            # HiGHS/Gurobi MPS reader and O(nnz) DEC decomposer
 ├── optim.py             # SolverBackend abstraction (HighsBackend, GurobiBackend)
+├── heuristics.py        # Proposal-pool MIP & original-space re-pricing heuristics
 ├── functions.py         # Small helper utilities (convexity names, integrality checks)
 ├── dw/
 │   ├── record.py        # ProposalPQ and O(1) DWRecord

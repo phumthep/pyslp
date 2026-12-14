@@ -11,6 +11,7 @@ import scipy.sparse as sp
 
 from splitoptpy.config import LRConfig
 from splitoptpy.dw.subproblems import Subproblems
+from splitoptpy.heuristics import ProposalPoolCollector
 from splitoptpy.optim import (
     SolverBackend,
     SolveStatus,
@@ -512,6 +513,11 @@ class LagrangianRelaxation:
 
         ergodic_sum = np.zeros(total_vars, dtype=np.float64)
         ergodic_count = 0
+        proposal_pool = (
+            ProposalPoolCollector(dw_problem.n_subproblems)
+            if cfg.heuristic_freq > 0
+            else None
+        )
 
         dual_history: list[float] = []
         best_dual_history: list[float] = []
@@ -636,6 +642,25 @@ class LagrangianRelaxation:
                 best_ub = primal_orig_obj
                 best_feasible_x = x_iter.copy()
 
+            # Periodically run the restricted proposal-pool MIP heuristic to
+            # discover certified primal upper bounds live during LR ascent.
+            if proposal_pool is not None:
+                proposal_pool.record_full(x_iter, self._block_var_offsets)
+                if lr_iter % cfg.heuristic_freq == 0:
+                    h_res = proposal_pool.run_heuristic(
+                        dw_problem=dw_problem,
+                        solver_config=cfg.subproblem,
+                        relax=cfg.relax_subproblems,
+                    )
+                    if (
+                        h_res.feasible
+                        and h_res.objval is not None
+                        and h_res.x is not None
+                        and (best_ub is None or h_res.objval < best_ub)
+                    ):
+                        best_ub = h_res.objval
+                        best_feasible_x = h_res.x.copy()
+
             if dual_val > best_dual + 1e-10:
                 best_dual = dual_val
                 best_mu_c = mu_c.copy()
@@ -733,6 +758,26 @@ class LagrangianRelaxation:
             if best_ub is None or ergodic_obj < best_ub:
                 best_ub = ergodic_obj
                 best_feasible_x = x_ergodic.copy()
+
+        # Final proposal-pool heuristic pass if enabled and not just executed.
+        if (
+            proposal_pool is not None
+            and final_iter > 0
+            and final_iter % cfg.heuristic_freq != 0
+        ):
+            h_res = proposal_pool.run_heuristic(
+                dw_problem=dw_problem,
+                solver_config=cfg.subproblem,
+                relax=cfg.relax_subproblems,
+            )
+            if (
+                h_res.feasible
+                and h_res.objval is not None
+                and h_res.x is not None
+                and (best_ub is None or h_res.objval < best_ub)
+            ):
+                best_ub = h_res.objval
+                best_feasible_x = h_res.x.copy()
 
         gap: float | None = None
         if best_ub is not None and np.isfinite(best_ub):

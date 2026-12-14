@@ -11,7 +11,7 @@ This document tracks the algorithmic enhancements added to `splitoptpy` across L
 | **Milestone 1** | Certified MIP dual bounds (`Solution.dual_bound`), integer MOV relaxation/restoration in DW, serious-step Wentges stabilization with stabilized dual bounds, and `improve_patience` | **Implemented** |
 | **Milestone 2** | Multi-cut $\ell_\infty$ Trust-Region Cutting-Plane master for Lagrangian Relaxation (Linderoth & Wright 2003 trust-region management) | **Implemented** |
 | **Milestone 3** | Proximal Bundle Dual QP master for Dantzig-Wolfe (Kiwiel-style adaptive proximal stabilization) | **Implemented** |
-| **Milestone 4** | Column pool management (aging, reduced-cost fixing, inactive-pool pricing) and active primal repair / re-pricing rounding heuristics | Planned |
+| **Milestone 4** | Column pool management (aging, reduced-cost fixing, inactive-pool pricing) and active primal repair / re-pricing rounding heuristics | **Implemented** |
 | **Milestone 5** | Original-space Branch-and-Price tree search with parent column reuse | Planned |
 
 ---
@@ -116,6 +116,27 @@ Standard simplex-based Dantzig-Wolfe column generation requires a separate Phase
 
 - **Best fit:** Multi-block MILPs and structured LPs with small-to-moderate coupling dimensions (tens to hundreds of coupling constraints), where avoiding Phase I and dampening dual oscillation reduces expensive MILP pricing calls (e.g., on the 12×8 coupled binary knapsack MILP, `master_method="bundle"` reaches `-1,647.3490` at `0.0000%` gap in **7 iterations / 0.37 s**).
 - **Solver scaling note:** HiGHS uses an active-set QP solver (`quass`) whose per-iteration cost grows faster than simplex LP when thousands of box-bounded MOV dual slacks are present; for very high-dimensional continuous LP masters with thousands of MOVs, `master_method="simplex"` with Wentges smoothing (or `master=SolverConfig(backend="gurobi")` for barrier QP) is typically faster.
+
+---
+
+## Milestone 4: Column Pool Management & Active Primal Heuristics
+
+### 1. Solver Backend Primitives (`src/splitoptpy/optim.py`)
+
+Added two vectorized column-management methods to `SolverBackend`, `HighsBackend`, and `GurobiBackend`:
+- `get_reduced_costs()`: Returns LP reduced costs for all active variables (`col_dual` in HiGHS, `RC` in Gurobi).
+- `delete_columns(col_indices)`: Deletes selected columns in batch and keeps internal column metadata (`_var_names`, `_var_is_int`, `_vars`) contiguous.
+
+### 2. Column Pool Management in Dantzig-Wolfe (`src/splitoptpy/dw/master.py`, `src/splitoptpy/dw/dw.py`, `src/splitoptpy/config.py`)
+
+- **Column Aging & Reduced-Cost Pruning (`DWConfig.col_age_limit`):** `MasterProblem.reduce_columns()` tracks consecutive strictly non-basic iterations (`primal <= 1e-9` and `rc >= 1e-8`) for every active $\beta$ column, pruning aged-out columns (and optionally reduced-cost-pruned columns when a valid primal upper bound is known) into `inactive_columns` while always preserving at least one active extreme-point column per block so convexity constraints stay feasible.
+- **Zero-Cost Inactive-Pool Pricing (`DWConfig.pool_pricing`):** Before calling expensive LP/MILP subproblem solvers in Phase I or Phase II, `MasterProblem.restore_columns()` prices `inactive_columns` via vectorized sparse dot products against current RMP duals and restores any negatively-priced columns directly into the active RMP. Non-entering proposals discovered during Wentges-stabilized pricing are also cached in the inactive pool for future reuse.
+
+### 3. Active Primal Feasibility & Upper-Bounding Heuristics (`src/splitoptpy/heuristics.py`)
+
+Implemented two general, problem-agnostic primal heuristics exported from `splitoptpy`:
+- **Restricted Proposal-Pool MIP (`recover_primal_from_pool`, `ProposalPoolCollector`):** Accumulates unique block extreme points visited during dual iterations and solves a compact multiple-choice Restricted Master MIP (selecting one visited proposal per block plus original MOVs subject to master coupling constraints) to certify integer-feasible primal upper bounds with zero extra subproblem solves. Integrated into `LagrangianRelaxation`, `SurrogateLagrangianRelaxation`, and `CuttingPlaneLR` via `heuristic_freq > 0`, feeding discovered upper bounds live into Polyak step sizes and primal-dual gap termination.
+- **Original-Space Rounding with Re-Pricing (`recover_primal_by_repricing`, `DantzigWolfe.reoptimize_with_repricing_rounding`):** Rounds integer variables in original variable space, fixes their bounds inside the subproblems and MOVs, and runs a fast continuous column-generation pass to price missing continuous completions—falling back to a partial-fixing restricted MIP (fixing only variables already near-integral) when full rounding is infeasible.
 
 
 

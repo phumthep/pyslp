@@ -198,6 +198,29 @@ class SolverBackend(ABC):
     def get_primal(self) -> np.ndarray:
         """Returns the current primal variable values as a 1D float64 array."""
 
+    @abstractmethod
+    def get_reduced_costs(self) -> np.ndarray:
+        """Returns LP reduced costs for all variables from the latest solve.
+
+        Returns:
+            1D float64 array of length ``num_vars``.
+
+        Raises:
+            RuntimeError: If reduced costs are unavailable (e.g., non-optimal
+                or integer model).
+        """
+
+    @abstractmethod
+    def delete_columns(self, col_indices: np.ndarray) -> None:
+        """Deletes selected columns from the model in batch.
+
+        Remaining columns shift left in order so indices stay contiguous
+        ``0 .. num_vars - 1``.
+
+        Args:
+            col_indices: 1D int32 array of zero-based column indices to remove.
+        """
+
     def get_primal_df(self) -> pd.DataFrame:
         """Returns primal variable names and values as a DataFrame."""
         return pd.DataFrame(
@@ -728,6 +751,38 @@ class HighsBackend(SolverBackend):
             self._highs.getSolution().col_value, dtype=np.float64
         ).copy()
 
+    def get_reduced_costs(self) -> np.ndarray:
+        """Returns LP reduced costs from the latest optimal HiGHS solve."""
+        if self.status != SolveStatus.OPTIMAL:
+            raise RuntimeError(
+                "Reduced costs unavailable for solver status "
+                f"{self.status.value!r}."
+            )
+        return np.asarray(
+            self._highs.getSolution().col_dual, dtype=np.float64
+        ).copy()
+
+    def delete_columns(self, col_indices: np.ndarray) -> None:
+        """Deletes selected columns from the HiGHS model in one batch call."""
+        idx = np.unique(np.asarray(col_indices, dtype=np.int32).reshape(-1))
+        if idx.size == 0:
+            return
+        if int(idx[0]) < 0 or int(idx[-1]) >= self.num_vars:
+            raise IndexError(
+                f"Column index out of bounds for num_vars={self.num_vars}."
+            )
+        status = self._highs.deleteCols(int(idx.size), idx)
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError("HiGHS failed to delete columns.")
+        drop_set = set(int(i) for i in idx)
+        self._var_names = [
+            name for i, name in enumerate(self._var_names) if i not in drop_set
+        ]
+        self._var_is_int = [
+            flag for i, flag in enumerate(self._var_is_int) if i not in drop_set
+        ]
+        self._col_indices = np.arange(len(self._var_names), dtype=np.int32)
+
     def set_objective(self, coeffs: np.ndarray) -> None:
         """Replaces all linear objective coefficients in one C++ call."""
         arr = np.asarray(coeffs, dtype=np.float64).reshape(-1)
@@ -1229,6 +1284,35 @@ class GurobiBackend(SolverBackend):
         return np.asarray(
             self._model.getAttr("X", self._vars), dtype=np.float64
         )
+
+    def get_reduced_costs(self) -> np.ndarray:
+        """Returns LP reduced costs in one batch C-API call."""
+        if self.status != SolveStatus.OPTIMAL:
+            raise RuntimeError(
+                "Reduced costs unavailable for solver status "
+                f"{self.status.value!r}."
+            )
+        return np.asarray(
+            self._model.getAttr("RC", self._vars), dtype=np.float64
+        )
+
+    def delete_columns(self, col_indices: np.ndarray) -> None:
+        """Deletes selected variables from the Gurobi model in batch."""
+        idx = np.unique(np.asarray(col_indices, dtype=np.int32).reshape(-1))
+        if idx.size == 0:
+            return
+        if int(idx[0]) < 0 or int(idx[-1]) >= self.num_vars:
+            raise IndexError(
+                f"Column index out of bounds for num_vars={self.num_vars}."
+            )
+        drop_set = set(int(i) for i in idx)
+        to_remove = [self._vars[int(i)] for i in idx]
+        self._model.remove(to_remove)
+        self._model.update()
+        self._vars = [v for i, v in enumerate(self._vars) if i not in drop_set]
+        self._var_names = [
+            name for i, name in enumerate(self._var_names) if i not in drop_set
+        ]
 
     def set_objective(self, coeffs: np.ndarray) -> None:
         """Replaces all linear objective coefficients without LinExpr build."""

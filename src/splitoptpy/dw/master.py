@@ -79,6 +79,11 @@ class MasterProblem:
         self.verbose = bool(verbose)
 
         self.beta_columns: list[BetaColumn] = []
+        self._active_pqs: list[ProposalPQ] = []
+        self._col_ages: list[int] = []
+        self.inactive_columns: list[ProposalPQ] = []
+        self.columns_removed_total: int = 0
+        self.columns_restored_total: int = 0
         self.phase: int = 1
         self.status: SolveStatus = SolveStatus.OTHER
         self.objval: float | None = None
@@ -183,9 +188,189 @@ class MasterProblem:
                     is_ray=pq.is_ray,
                 )
             )
+            self._active_pqs.append(pq)
+            self._col_ages.append(0)
             added += 1
         pending_pqs.clear()
         return added
+
+    def add_inactive_column(self, pq: ProposalPQ) -> None:
+        """Stores a non-entering column in the inactive pool for later reuse."""
+        self.inactive_columns.append(pq)
+
+    def get_reduced_costs(self) -> np.ndarray:
+        """Returns LP reduced costs for all active RMP columns."""
+        return self.solver.get_reduced_costs()
+
+    def reduce_columns(
+        self,
+        age_limit: int,
+        dual_bound: float | None = None,
+        upper_bound: float | None = None,
+    ) -> int:
+        """Prunes stale non-basic columns from the active RMP into the pool.
+
+        Increments the age of every active ``beta`` column that is strictly
+        non-basic (zero primal weight and positive reduced cost) and resets
+        the age of active/basic columns. Columns exceeding ``age_limit`` (or
+        pruned via reduced-cost fixing when ``dual_bound + rc > upper_bound``)
+        are deleted from the LP solver and moved to ``inactive_columns`` while
+        always preserving at least one active extreme-point column per block
+        so convexity constraints stay feasible.
+
+        Args:
+            age_limit: Maximum consecutive non-basic iterations before pruning.
+            dual_bound: Optional certified global dual lower bound.
+            upper_bound: Optional valid primal upper bound for reduced-cost
+                pruning.
+
+        Returns:
+            Number of columns removed from the active RMP.
+        """
+        if self.phase != 2 or self.status != SolveStatus.OPTIMAL:
+            return 0
+        if not self.beta_columns:
+            return 0
+
+        rc = self.solver.get_reduced_costs()
+        primal = self.solver.get_primal()
+
+        # Count active extreme-point columns per block so we never empty any
+        # block's convexity constraint.
+        active_pts = np.zeros(self.n_subproblems, dtype=np.int32)
+        for bc in self.beta_columns:
+            if not bc.is_ray:
+                active_pts[bc.block_id] += 1
+
+        use_rc_fix = (
+            dual_bound is not None
+            and upper_bound is not None
+            and np.isfinite(dual_bound)
+            and np.isfinite(upper_bound)
+        )
+
+        del_solver_cols: list[int] = []
+        keep_betas: list[BetaColumn] = []
+        keep_pqs: list[ProposalPQ] = []
+        keep_ages: list[int] = []
+
+        for bc, pq, age in zip(
+            self.beta_columns, self._active_pqs, self._col_ages, strict=True
+        ):
+            c_idx = bc.col_idx
+            col_val = float(primal[c_idx])
+            col_rc = float(rc[c_idx])
+
+            if col_val > 1e-9 or col_rc < 1e-8:
+                new_age = 0
+                should_drop = False
+            else:
+                new_age = age + 1
+                can_drop = bc.is_ray or int(active_pts[bc.block_id]) > 1
+                aged_out = new_age >= age_limit
+                rc_pruned = (
+                    use_rc_fix
+                    and dual_bound is not None
+                    and upper_bound is not None
+                    and (dual_bound + col_rc > upper_bound + 1e-7)
+                )
+                should_drop = can_drop and (aged_out or rc_pruned)
+
+            if should_drop:
+                if not bc.is_ray:
+                    active_pts[bc.block_id] -= 1
+                del_solver_cols.append(c_idx)
+                self.inactive_columns.append(pq)
+            else:
+                keep_betas.append(bc)
+                keep_pqs.append(pq)
+                keep_ages.append(new_age)
+
+        if not del_solver_cols:
+            self._col_ages = keep_ages
+            return 0
+
+        self.solver.delete_columns(np.asarray(del_solver_cols, dtype=np.int32))
+        # Re-solve immediately (0 simplex iterations since only strictly
+        # non-basic zero-weight columns were deleted) so solver primal/dual
+        # solution arrays stay aligned with the re-indexed beta_columns.
+        self.solver.optimize()
+
+        # Re-index surviving beta columns contiguously after the leading MOVs.
+        reindexed: list[BetaColumn] = []
+        for pos, bc in enumerate(keep_betas):
+            reindexed.append(
+                BetaColumn(
+                    col_idx=self.num_mov + pos,
+                    block_id=bc.block_id,
+                    dw_iter=bc.dw_iter,
+                    is_ray=bc.is_ray,
+                )
+            )
+        self.beta_columns = reindexed
+        self._active_pqs = keep_pqs
+        self._col_ages = keep_ages
+        self.columns_removed_total += len(del_solver_cols)
+        return len(del_solver_cols)
+
+    def restore_columns(
+        self,
+        phase: int,
+        lambdas: np.ndarray,
+        alphas: np.ndarray,
+        rc_tol: float = 1e-6,
+    ) -> int:
+        """Prices the inactive column pool and restores entering columns.
+
+        Avoids expensive LP/MILP pricing subproblem solves whenever previously
+        generated inactive columns already have negative reduced cost (or
+        negative Farkas reduced cost in Phase I) at the current RMP duals.
+
+        Args:
+            phase: Current Dantzig-Wolfe phase (1 = Farkas, 2 = optimality).
+            lambdas: Current master-constraint duals (or Farkas duals).
+            alphas: Current convexity-constraint duals (or Farkas duals).
+            rc_tol: Minimum negative reduced-cost magnitude required to enter.
+
+        Returns:
+            Number of columns restored from the inactive pool.
+        """
+        if not self.inactive_columns:
+            return 0
+
+        duals_full = np.concatenate(
+            (
+                np.asarray(lambdas, dtype=np.float64).reshape(-1),
+                np.asarray(alphas, dtype=np.float64).reshape(-1),
+            )
+        )
+
+        to_restore: list[ProposalPQ] = []
+        remaining: list[ProposalPQ] = []
+
+        for pq in self.inactive_columns:
+            dual_dot = (
+                float(duals_full[pq.row_indices] @ pq.row_values)
+                if pq.row_indices.size > 0
+                else 0.0
+            )
+            if phase == 1:
+                entering = dual_dot < -rc_tol
+            else:
+                entering = (pq.obj_coeff - dual_dot) < -rc_tol
+
+            if entering:
+                to_restore.append(pq)
+            else:
+                remaining.append(pq)
+
+        if not to_restore:
+            return 0
+
+        self.inactive_columns = remaining
+        restored = self.add_columns(to_restore)
+        self.columns_restored_total += restored
+        return restored
 
     def solve(self) -> Solution:
         """Solves the RMP and updates phase, status, and recorded stats.

@@ -10,6 +10,11 @@ from splitoptpy.config import (
     SolverConfig,
 )
 from splitoptpy.dw import DantzigWolfe, DWResult
+from splitoptpy.heuristics import (
+    PrimalHeuristicResult,
+    recover_primal_by_repricing,
+    recover_primal_from_pool,
+)
 from splitoptpy.lr import (
     CuttingPlaneLR,
     CuttingPlaneLRResult,
@@ -56,6 +61,7 @@ __all__ = [
     "LinearProgram",
     "MasterData",
     "OptProblem",
+    "PrimalHeuristicResult",
     "Proposal",
     "SLBLRConfig",
     "SLBLRResult",
@@ -68,4 +74,6 @@ __all__ = [
     "parse_dec",
     "parse_mps",
     "parse_mps_dec",
+    "recover_primal_by_repricing",
+    "recover_primal_from_pool",
 ]

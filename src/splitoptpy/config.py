@@ -102,6 +102,13 @@ class DWConfig:
             primal-feasible bundle solve terminates (>= 0).
         bundle_max_stalls: Consecutive non-progressing bundle iterations
             allowed before terminating cleanly (>= 1).
+        col_age_limit: Optional maximum consecutive non-basic iterations
+            before an active RMP column is moved to the inactive pool
+            (>= 1, or ``None`` to disable column deletion). Applies to
+            ``master_method="simplex"``.
+        pool_pricing: Whether to scan inactive pool columns against current
+            duals (restoring any negatively-priced columns) before invoking
+            the pricing subproblem solvers.
         parallel_subproblems: Whether to solve independent subproblems
             concurrently using a thread pool.
         max_workers: Optional worker thread cap when parallel_subproblems is
@@ -127,6 +134,8 @@ class DWConfig:
     bundle_reduce_tol: float = 0.5
     bundle_min_increase: float = 1e-6
     bundle_max_stalls: int = 30
+    col_age_limit: int | None = None
+    pool_pricing: bool = True
     parallel_subproblems: bool = False
     max_workers: int | None = None
     verbose: bool = False
@@ -193,6 +202,10 @@ class DWConfig:
             raise ValueError(
                 f"bundle_max_stalls must be >= 1, got {self.bundle_max_stalls}."
             )
+        if self.col_age_limit is not None and self.col_age_limit < 1:
+            raise ValueError(
+                f"col_age_limit must be >= 1, got {self.col_age_limit}."
+            )
         if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(
                 f"max_workers must be >= 1, got {self.max_workers}."
@@ -227,6 +240,9 @@ class LRConfig:
         deflection: Whether to use Camerini-Fratta-Maffioli (CFM) deflected
             subgradients to reduce dual zigzagging.
         upper_bound: Optional known primal upper bound for Polyak step sizes.
+        heuristic_freq: Frequency (in iterations) to run the restricted
+            proposal-pool MIP heuristic to discover primal-feasible upper
+            bounds (0 disables periodic heuristic calls).
         relax_subproblems: Whether to relax subproblem integrality constraints.
         parallel_subproblems: Whether to solve independent subproblems
             concurrently using a thread pool.
@@ -247,6 +263,7 @@ class LRConfig:
     grad_tol: float = 1e-6
     deflection: bool = False
     upper_bound: float | None = None
+    heuristic_freq: int = 0
     relax_subproblems: bool = False
     parallel_subproblems: bool = False
     max_workers: int | None = None
@@ -285,6 +302,10 @@ class LRConfig:
             raise ValueError(f"gap_tol must be >= 0, got {self.gap_tol}.")
         if self.grad_tol < 0.0:
             raise ValueError(f"grad_tol must be >= 0, got {self.grad_tol}.")
+        if self.heuristic_freq < 0:
+            raise ValueError(
+                f"heuristic_freq must be >= 0, got {self.heuristic_freq}."
+            )
         if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(
                 f"max_workers must be >= 1, got {self.max_workers}."
@@ -407,6 +428,9 @@ class SLBLRConfig:
         min_stepsize: Minimum stepsize termination threshold (>= 0).
         upper_bound: Optional known primal upper bound for gap tracking and
             initial level estimation.
+        heuristic_freq: Frequency (in iterations) to run the restricted
+            proposal-pool MIP heuristic to discover primal-feasible upper
+            bounds (0 disables periodic heuristic calls).
         relax_subproblems: Whether to relax subproblem integrality constraints.
         parallel_subproblems: Whether to solve multi-block batches and exact
             dual evaluations concurrently using a thread pool.
@@ -430,6 +454,7 @@ class SLBLRConfig:
     grad_tol: float = 1e-6
     min_stepsize: float = 1e-12
     upper_bound: float | None = None
+    heuristic_freq: int = 0
     relax_subproblems: bool = False
     parallel_subproblems: bool = False
     max_workers: int | None = None
@@ -473,6 +498,10 @@ class SLBLRConfig:
         if self.min_stepsize < 0.0:
             raise ValueError(
                 f"min_stepsize must be >= 0, got {self.min_stepsize}."
+            )
+        if self.heuristic_freq < 0:
+            raise ValueError(
+                f"heuristic_freq must be >= 0, got {self.heuristic_freq}."
             )
         if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(
@@ -527,6 +556,9 @@ class CuttingPlaneLRConfig:
             interior-point (barrier, no-crossover) solver to obtain analytic-
             center multipliers, falling back to simplex on numerical issues.
         upper_bound: Optional known primal upper bound for gap tracking.
+        heuristic_freq: Frequency (in iterations) to run the restricted
+            proposal-pool MIP heuristic to discover primal-feasible upper
+            bounds (0 disables periodic heuristic calls).
         relax_subproblems: Whether to relax subproblem integrality constraints.
         parallel_subproblems: Whether to solve independent subproblems
             concurrently using a thread pool.
@@ -552,6 +584,7 @@ class CuttingPlaneLRConfig:
     max_stalls: int = 5
     use_barrier: bool = False
     upper_bound: float | None = None
+    heuristic_freq: int = 0
     relax_subproblems: bool = False
     parallel_subproblems: bool = False
     max_workers: int | None = None
@@ -606,6 +639,10 @@ class CuttingPlaneLRConfig:
             raise ValueError(f"cut_tol must be >= 0, got {self.cut_tol}.")
         if self.max_stalls < 1:
             raise ValueError(f"max_stalls must be >= 1, got {self.max_stalls}.")
+        if self.heuristic_freq < 0:
+            raise ValueError(
+                f"heuristic_freq must be >= 0, got {self.heuristic_freq}."
+            )
         if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(
                 f"max_workers must be >= 1, got {self.max_workers}."
