@@ -89,8 +89,7 @@ Implemented `CuttingPlaneLR`, `CuttingPlaneLRResult`, and `CuttingPlaneLRConfig`
 ### 4. Empirical Observations
 
 - **Coupled 12×8 Binary Knapsack MILP (`4` coupling rows, `4` threads):** Converges to the exact Lagrangian dual optimum (`-1,647.3490`, `0.00000%` dual outer-approximation gap, `0.21%` from monolithic MIP optimum) in **7 iterations / 0.42 s** (vs. `25` iterations / `1.19 s` to `-1,651.70` for first-order LR, and `4.23 s` for monolithic HiGHS).
-- **PowNet Laos LP (`144` coupling rows, `3,024` pure-MOV rows):** Reaches the exact optimum (`408,467.6773`, `0.00000%` error) in **137 iterations / 2.28 s** (vs. `2.21%` gap for `LR Adam` and `25.70%` gap for `LR Polyak+CFM`).
-- **Large pure-MOV network subproblems (e.g., PowNet Cambodia):** When a single MOV subproblem contains thousands of network variables and constraints, outer-approximating $L_{\text{mov}}(\mu)$ via cutting planes requires many cuts; keeping MOVs directly inside the master LP/QP (as in Dantzig-Wolfe / Milestone 3's Proximal Bundle DW master) is better suited for that regime.
+- **Power-System Network Benchmarks:** See [docs/pownet_benchmarks.md](pownet_benchmarks.md) for full LP and MILP comparisons on Cambodia, Laos, and Thailand instances (including when multi-cut cutting-plane LR excels vs. when keeping large MOV networks directly in a Dantzig-Wolfe master is faster).
 
 ---
 
