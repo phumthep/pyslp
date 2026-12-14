@@ -268,3 +268,160 @@ def generate_coupled_knapsack_milp(
         blocks=tuple(blocks),
         name=f"coupled_knapsack_{n_blocks}x{block_vars}",
     )
+
+
+def bragin_example_1() -> tuple[LinearProgram, DWProblem]:
+    """Six-variable integer test problem from Bragin & Tucker (2022) Eqs. 23-25.
+
+    Originally introduced in Bragin et al. (2020) to verify multiplier
+    convergence to known optimal duals:
+
+        min  x1 + 2 x2 + 3 x3 + x4 + 2 x5 + 3 x6
+        s.t. x1 + 3 x2 + 5 x3 + x4 + 3 x5 + 5 x6 >= 26
+             2 x1 + 1.5 x2 + 5 x3 + 2 x4 + 0.5 x5 + x6 >= 16
+             x_i in {0, 1, 2, 3},  i = 1, ..., 6.
+
+    Decomposed into six single-variable integer subproblems with two coupling
+    constraints. In SplitOptPy's ``G``-constraint sign convention (``mu <= 0``),
+    the unique optimal dual multipliers are ``mu* = (-0.6, 0.0)`` (i.e.
+    ``lambda* = (0.6, 0.0)`` in the paper), with exact dual optimum
+    ``q(mu*) = 15.6`` and integer primal optimum ``z* = 16.0``.
+
+    Returns:
+        Tuple ``(linear_program, dw_problem)``.
+    """
+    c = np.array([1.0, 2.0, 3.0, 1.0, 2.0, 3.0], dtype=np.float64)
+    a_master = np.array(
+        [
+            [1.0, 3.0, 5.0, 1.0, 3.0, 5.0],
+            [2.0, 1.5, 5.0, 2.0, 0.5, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    blocks: list[BlockData] = []
+    for i in range(6):
+        blocks.append(
+            BlockData(
+                block_id=i,
+                c=np.array([c[i]], dtype=np.float64),
+                A_block=sp.csc_matrix((0, 1), dtype=np.float64),
+                A_master=sp.csc_matrix(a_master[:, i : i + 1]),
+                rhs=np.empty(0, dtype=np.float64),
+                senses=np.empty(0, dtype="<U1"),
+                lb=np.array([0.0], dtype=np.float64),
+                ub=np.array([3.0], dtype=np.float64),
+                vtypes=np.array(["I"], dtype="<U1"),
+                var_names=(f"x{i + 1}",),
+                constr_names=(),
+            )
+        )
+
+    master = MasterData(
+        rhs=np.array([26.0, 16.0], dtype=np.float64),
+        senses=np.array(["G", "G"], dtype="<U1"),
+        constr_names=("c1", "c2"),
+        c_mov=np.empty(0, dtype=np.float64),
+        A_mov=sp.csc_matrix((2, 0), dtype=np.float64),
+        lb_mov=np.empty(0, dtype=np.float64),
+        ub_mov=np.empty(0, dtype=np.float64),
+        vtypes_mov=np.empty(0, dtype="<U1"),
+        var_names_mov=(),
+    )
+    dw_problem = DWProblem(
+        master=master,
+        blocks=tuple(blocks),
+        name="bragin_example_1",
+    )
+    return dw_problem.to_linear_program(), dw_problem
+
+
+def generate_gap_milp(
+    n_machines: int = 5,
+    n_jobs: int = 30,
+    gap_type: str = "D",
+    seed: int = 42,
+) -> DWProblem:
+    """Generates a Generalized Assignment Problem (GAP) MILP per Supplement 4.2.
+
+    Follows Eqs. (33)-(35) of Bragin & Tucker (2022) Supplementary Information,
+    decomposed by machine into ``n_machines`` independent 0-1 knapsack blocks
+    coupled by ``n_jobs`` equality assignment constraints
+    ``sum_m x_{m,j} = 1``.
+
+    Args:
+        n_machines: Number of machines (subproblem blocks, >= 2).
+        n_jobs: Number of jobs (relaxed assignment constraints, >= 2).
+        gap_type: Instance correlation class: ``"D"`` (strongly inversely
+            correlated linear costs) or ``"E"`` (nonlinearly correlated costs).
+        seed: Random number generator seed.
+
+    Returns:
+        A feasible binary ``DWProblem`` representing the GAP instance.
+
+    Raises:
+        ValueError: If ``gap_type`` is not ``"D"`` or ``"E"``.
+    """
+    rng = np.random.default_rng(seed)
+    gap_key = gap_type.strip().upper()
+    if gap_key not in ("D", "E"):
+        raise ValueError(f"Unsupported gap_type {gap_type!r}; use 'D' or 'E'.")
+
+    if gap_key == "D":
+        weights = rng.integers(1, 101, size=(n_machines, n_jobs)).astype(
+            np.float64
+        )
+        noise = rng.integers(-10, 11, size=(n_machines, n_jobs)).astype(
+            np.float64
+        )
+        costs = 111.0 - weights + noise
+    else:
+        u = rng.uniform(1e-3, 1.0, size=(n_machines, n_jobs))
+        weights = np.maximum(1.0, np.floor(1.0 - 10.0 * np.log(u)))
+        noise = rng.uniform(0.0, 10.0, size=(n_machines, n_jobs))
+        costs = np.maximum(1.0, np.round(1000.0 / weights - noise))
+
+    # Build a random feasible assignment to guarantee primal feasibility while
+    # keeping machine capacities tight (~80% of average per-machine load).
+    assigned = rng.integers(0, n_machines, size=n_jobs)
+    feas_loads = np.zeros(n_machines, dtype=np.float64)
+    for j in range(n_jobs):
+        feas_loads[int(assigned[j])] += weights[int(assigned[j]), j]
+
+    base_caps = np.floor(0.8 * weights.sum(axis=1) / float(n_machines))
+    capacities = np.maximum(base_caps, np.ceil(feas_loads))
+
+    eye_jobs = sp.eye(n_jobs, format="csc", dtype=np.float64)
+    blocks: list[BlockData] = []
+    for m in range(n_machines):
+        blocks.append(
+            BlockData(
+                block_id=m,
+                c=costs[m].copy(),
+                A_block=sp.csc_matrix(weights[m : m + 1, :]),
+                A_master=eye_jobs.copy(),
+                rhs=np.array([capacities[m]], dtype=np.float64),
+                senses=np.array(["L"], dtype="<U1"),
+                lb=np.zeros(n_jobs, dtype=np.float64),
+                ub=np.ones(n_jobs, dtype=np.float64),
+                vtypes=np.full(n_jobs, "B", dtype="<U1"),
+                var_names=tuple(f"x_{m}_{j}" for j in range(n_jobs)),
+                constr_names=(f"cap_{m}",),
+            )
+        )
+
+    master = MasterData(
+        rhs=np.ones(n_jobs, dtype=np.float64),
+        senses=np.full(n_jobs, "E", dtype="<U1"),
+        constr_names=tuple(f"assign_{j}" for j in range(n_jobs)),
+        c_mov=np.empty(0, dtype=np.float64),
+        A_mov=sp.csc_matrix((n_jobs, 0), dtype=np.float64),
+        lb_mov=np.empty(0, dtype=np.float64),
+        ub_mov=np.empty(0, dtype=np.float64),
+        vtypes_mov=np.empty(0, dtype="<U1"),
+        var_names_mov=(),
+    )
+    return DWProblem(
+        master=master,
+        blocks=tuple(blocks),
+        name=f"gap_{gap_key}_{n_machines}x{n_jobs}",
+    )

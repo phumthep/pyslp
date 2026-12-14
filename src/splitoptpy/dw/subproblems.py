@@ -232,6 +232,39 @@ class Subproblems:
             self._record(subp.block_id, sol)
         return solutions
 
+    def update_and_solve_subset(
+        self,
+        block_ids: list[int] | tuple[int, ...],
+        phase: int,
+        lambdas: np.ndarray,
+    ) -> list[Solution]:
+        """Updates objectives and solves a selected subset of subproblems.
+
+        Args:
+            block_ids: Sequence of zero-based block indices to solve.
+            phase: Dantzig-Wolfe phase (1 = Farkas, 2 = reduced cost).
+            lambdas: 1D master dual vector.
+
+        Returns:
+            List of ``Solution`` objects aligned with ``block_ids``.
+        """
+        selected = [self.items[bid] for bid in block_ids]
+        if not selected:
+            return []
+
+        def _solve_one(subp: Subproblem) -> Solution:
+            subp.update_objective(phase, lambdas)
+            return subp.solve()
+
+        if self._executor is not None and len(selected) > 1:
+            solutions = list(self._executor.map(_solve_one, selected))
+        else:
+            solutions = [_solve_one(subp) for subp in selected]
+
+        for subp, sol in zip(selected, solutions, strict=True):
+            self._record(subp.block_id, sol)
+        return solutions
+
     def close(self) -> None:
         """Shuts down any worker pool and releases all subproblem solvers."""
         if self._executor is not None:

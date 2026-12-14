@@ -289,3 +289,121 @@ class ADMMConfig:
     def replace(self, **kwargs: object) -> ADMMConfig:
         """Returns a copy of this configuration with selected fields updated."""
         return replace(self, **kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class SLBLRConfig:
+    """Configuration for Surrogate Level-Based Lagrangian Relaxation (SLBLR).
+
+    Implements the decision-based Polyak level-estimation algorithm of
+    Bragin & Tucker (2022), generalized to support single-block cyclic updates,
+    parallel mini-batch updates, exact LP divergence detection (``nu = 0``),
+    and heuristic contraction detection (``nu > 0``).
+
+    Attributes:
+        max_iter: Maximum number of multiplier-updating iterations (>= 1).
+        zeta: Stepsize damping factor in ``(0, 1)`` (Eq. 21). Defaults to
+            ``2 / 3`` (``1 / 1.5`` from Table 1 of Bragin & Tucker 2022).
+        nu: Contraction-rate parameter ``>= 0`` for divergence detection.
+            ``nu = 0`` uses the exact LP feasibility test (Eq. 15, Theorem 2);
+            ``nu > 0`` uses the Apollonius-ball contraction test (Eq. 22).
+        gamma: Scaling parameter ``gamma`` in ``(0, 2)`` (Eq. 21). If ``None``,
+            defaults to ``min(1.0, batch_size / total_blocks)`` (matching
+            ``1 / I`` for single-block updates).
+        init_level: Optional initial upper-bound level estimate ``q_bar_0``.
+            When ``None``, uses ``upper_bound`` if provided, otherwise derives
+            ``q_bar_0`` from ``init_stepsize``.
+        init_stepsize: Initial stepsize ``s^0 > 0`` used to calibrate
+            ``q_bar_0`` when both ``init_level`` and ``upper_bound`` are
+            ``None``.
+        batch_size: Number of subproblem blocks solved per multiplier update
+            (>= 1). ``1`` corresponds to cyclic single-block SLBLR; larger
+            values enable parallel mini-batch updates.
+        eval_dual_every: Frequency (in multiplier-updating iterations) to
+            evaluate the exact Lagrangian dual ``q(mu_k)`` across all blocks.
+            When ``None``, defaults to once per full sweep over all blocks.
+        check_divergence_every: Frequency (in iterations) to check the
+            auxiliary divergence-detection feasibility problem (>= 1).
+        max_window_size: Maximum inequalities accumulated before forcing a
+            level update (>= 2).
+        gap_tol: Relative dual-to-primal gap stopping tolerance in percent
+            when a finite upper bound is available (>= 0).
+        grad_tol: Exact subgradient Euclidean norm stopping tolerance (>= 0).
+        min_stepsize: Minimum stepsize termination threshold (>= 0).
+        upper_bound: Optional known primal upper bound for gap tracking and
+            initial level estimation.
+        relax_subproblems: Whether to relax subproblem integrality constraints.
+        parallel_subproblems: Whether to solve multi-block batches and exact
+            dual evaluations concurrently using a thread pool.
+        max_workers: Optional worker thread cap when ``parallel_subproblems``
+            is True.
+        verbose: Whether to print per-evaluation SLBLR progress logs.
+        subproblem: Solver configuration for the Lagrangian subproblems.
+    """
+
+    max_iter: int = 500
+    zeta: float = 2.0 / 3.0
+    nu: float = 0.0
+    gamma: float | None = None
+    init_level: float | None = None
+    init_stepsize: float = 0.02
+    batch_size: int = 1
+    eval_dual_every: int | None = None
+    check_divergence_every: int = 1
+    max_window_size: int = 200
+    gap_tol: float = 1e-4
+    grad_tol: float = 1e-6
+    min_stepsize: float = 1e-12
+    upper_bound: float | None = None
+    relax_subproblems: bool = False
+    parallel_subproblems: bool = False
+    max_workers: int | None = None
+    verbose: bool = False
+    subproblem: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=True)
+    )
+
+    def __post_init__(self) -> None:
+        if self.max_iter < 1:
+            raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
+        if not (0.0 < self.zeta < 1.0):
+            raise ValueError(f"zeta must be in (0, 1), got {self.zeta}.")
+        if self.nu < 0.0:
+            raise ValueError(f"nu must be >= 0, got {self.nu}.")
+        if self.gamma is not None and not (0.0 < self.gamma < 2.0):
+            raise ValueError(f"gamma must be in (0, 2), got {self.gamma}.")
+        if self.init_stepsize <= 0.0:
+            raise ValueError(
+                f"init_stepsize must be > 0, got {self.init_stepsize}."
+            )
+        if self.batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {self.batch_size}.")
+        if self.eval_dual_every is not None and self.eval_dual_every < 1:
+            raise ValueError(
+                f"eval_dual_every must be >= 1, got {self.eval_dual_every}."
+            )
+        if self.check_divergence_every < 1:
+            raise ValueError(
+                "check_divergence_every must be >= 1, "
+                f"got {self.check_divergence_every}."
+            )
+        if self.max_window_size < 2:
+            raise ValueError(
+                f"max_window_size must be >= 2, got {self.max_window_size}."
+            )
+        if self.gap_tol < 0.0:
+            raise ValueError(f"gap_tol must be >= 0, got {self.gap_tol}.")
+        if self.grad_tol < 0.0:
+            raise ValueError(f"grad_tol must be >= 0, got {self.grad_tol}.")
+        if self.min_stepsize < 0.0:
+            raise ValueError(
+                f"min_stepsize must be >= 0, got {self.min_stepsize}."
+            )
+        if self.max_workers is not None and self.max_workers < 1:
+            raise ValueError(
+                f"max_workers must be >= 1, got {self.max_workers}."
+            )
+
+    def replace(self, **kwargs: object) -> SLBLRConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)

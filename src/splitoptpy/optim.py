@@ -312,7 +312,11 @@ class HighsBackend(SolverBackend):
                 "time_limit", float(self.config.timelimit)
             )
         if self.config.threads is not None:
-            self._highs.setOptionValue("threads", int(self.config.threads))
+            target_threads = int(self.config.threads)
+            cur_threads = hp.Highs.getThreadSchedulerNumThreads()
+            if cur_threads not in (0, target_threads):
+                hp.Highs.resetGlobalScheduler(True)
+            self._highs.setOptionValue("threads", target_threads)
 
     @classmethod
     def from_parts(

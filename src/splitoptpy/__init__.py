@@ -1,9 +1,20 @@
 """SplitOptPy: Splitting and decomposition for large-scale optimization."""
 
 from splitoptpy.admm import ADMM, ADMMResult
-from splitoptpy.config import ADMMConfig, DWConfig, LRConfig, SolverConfig
+from splitoptpy.config import (
+    ADMMConfig,
+    DWConfig,
+    LRConfig,
+    SLBLRConfig,
+    SolverConfig,
+)
 from splitoptpy.dw import DantzigWolfe, DWResult
-from splitoptpy.lr import LagrangianRelaxation, LRResult
+from splitoptpy.lr import (
+    LagrangianRelaxation,
+    LRResult,
+    SLBLRResult,
+    SurrogateLagrangianRelaxation,
+)
 from splitoptpy.optim import (
     GurobiBackend,
     HighsBackend,
@@ -40,10 +51,13 @@ __all__ = [
     "MasterData",
     "OptProblem",
     "Proposal",
+    "SLBLRConfig",
+    "SLBLRResult",
     "Solution",
     "SolveStatus",
     "SolverBackend",
     "SolverConfig",
+    "SurrogateLagrangianRelaxation",
     "create_solver",
     "parse_dec",
     "parse_mps",

@@ -20,7 +20,8 @@ src/splitoptpy/
 │   ├── subproblems.py   # Pricing subproblems with sparse updates & threading
 │   └── dw.py            # DantzigWolfe coordinator and DWResult
 ├── lr/
-│   └── lr.py            # LagrangianRelaxation subgradient ascent and LRResult
+│   ├── lr.py            # LagrangianRelaxation subgradient ascent and LRResult
+│   └── slblr.py         # SurrogateLagrangianRelaxation (SLBLR) and SLBLRResult
 ├── admm/
 │   └── admm.py          # 2-Block Sharing ADMM and ADMMResult
 └── problems/
