@@ -1,259 +1,241 @@
+"""Pricing subproblem wrappers with sparse updates and optional threading."""
+
 from __future__ import annotations
-from collections import defaultdict
 
-from gurobipy import GRB
-import gurobipy as gp
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
-import pandas as pd
+
+from pypolp.config import SolverConfig
+from pypolp.optim import Solution, SolverBackend, create_solver_from_parts
+from pypolp.problem_class import BlockData, DWProblem
 
 
-from pypolp.config import (
-    get_subp_warmstart,
-    get_subp_verbose,
-    get_subp_mipgap,
-    get_subp_relax,
-    get_gp_record,
-    )
-from pypolp.dw.record import DWRecord
-from pypolp.optim import GurobipyOptimizer, Proposal
-from pypolp.problem_class import DWProblem
+class Subproblem:
+    """Single Dantzig-Wolfe pricing subproblem backed by a sparse solver."""
 
-
-
-#-------------- Section break
-
-class Subproblem(GurobipyOptimizer):
-    ''' This class extends GurobipyOptimizer to keep block-specific information
-    and provide functionalities to update the objective coefficients.
-    '''
     def __init__(
-            self,
-            model: gp.Model,
-            warmstart: bool,
-            mipgap: float,
-            verbose: bool,
-            to_relax: bool,
-            ): 
-        # If the user did not specify, then use values from user_config.ini
-        if warmstart is None:
-            warmstart = get_subp_warmstart()
-            
-        if mipgap is None:
-            mipgap = get_subp_mipgap()
-            
-        if verbose is None:
-            self.verbose = get_subp_verbose()
-        else:
-            self.verbose = verbose
-            
-        if to_relax is None:
-            to_relax = get_subp_relax()
-        
-        # Inherit methods from GurobipyOptimizer class
-        super().__init__(
-            model = model,
-            warmstart = warmstart,
-            mipgap = mipgap,
-            verbose = self.verbose,
-            to_record = True,
-            to_relax = to_relax,
-            )
-        # Add-on attribute
-        self.block_id: int = None
-        self.cost_coeffs = None # original cost coefficients
-        self.A_master = None # constraint coeffs in the master problem
+        self,
+        block: BlockData,
+        solver: SolverBackend,
+        verbose: bool = False,
+    ) -> None:
+        """Initializes a pricing subproblem wrapper.
 
-        
-    def set_id(self, block_id: int) -> None:
-        ''' Label Subproblem class with an ID and change the gp.Model's name
-        using the format 'subproblem_{block_id}.'
-        '''
-        self.block_id = block_id
-        self.model.setAttr('ModelName', f'subproblem_{block_id}')
-        
-    
-    def set_c_A(self, cost_coeffs: pd.DataFrame, A_master: pd.DataFrame) -> None:
-        ''' These are coefficients in the master problem section.
-        '''
-        self.cost_coeffs = cost_coeffs
-        self.A_master = A_master
-    
-    
-    def _update_farkas(self, lambs: np.array) -> None:
-        x = np.array(self.model.getVars())
-        new_c = np.matmul(lambs.T, self.A_master.values)
-        new_c = new_c.flatten()
-        self.model.setObjective(
-            expr = new_c @ x,
-            sense = GRB.MINIMIZE)
-    
-    
-    def _update_reduced_cost(self, lambs: np.array) -> None:
-        x = np.array(self.model.getVars())
-        new_c = self.cost_coeffs.values.T - np.matmul(lambs.T, self.A_master.values)
-        new_c = new_c.flatten()
-        self.model.setObjective(
-            expr = new_c @ x,
-            sense = GRB.MINIMIZE)
-    
+        Args:
+            block: Sparse ``BlockData`` for this subproblem.
+            solver: Underlying ``SolverBackend`` instance.
+            verbose: Whether to print subproblem solve headers.
+        """
+        self.block = block
+        self.block_id = block.block_id
+        self.solver = solver
+        self.verbose = bool(verbose)
+        # Pre-transpose A_master to CSR once for fast matvec (A_master.T @ lam).
+        self._a_master_t = block.A_master.T.tocsr()
 
-    def update_c(self, dw_phase: int, lambs: np.array) -> None:
-        """
-        Update the cost cofficients either with Farkas pricing or reduced cost pricing
-        """
-        if dw_phase == 1:
-            self._update_farkas(lambs)
-        else:
-            self._update_reduced_cost(lambs)
-        # Gurobi requires manually updating the model
-        self.model.update()
-        
-        
     @classmethod
-    def fit(
-            cls,
-            model: gp.Model,
-            warmstart: bool,
-            mipgap: float,
-            verbose: bool,
-            to_relax: bool
-            ) -> Subproblem:
-        return cls(
-            model = model,
-            warmstart = warmstart,
-            mipgap = mipgap,
-            verbose = verbose,
-            to_relax = to_relax,
-            )
-        
-        
+    def from_block(
+        cls,
+        block: BlockData,
+        config: SolverConfig | None = None,
+        relax: bool = False,
+    ) -> Subproblem:
+        """Builds a Subproblem solver from a BlockData instance.
 
-#-------------- Section break
+        Args:
+            block: Sparse block specification.
+            config: Optional ``SolverConfig``.
+            relax: Whether to relax integer/binary variables to continuous.
 
-class Subproblems():
-    ''' This class is a collection of subproblems.
-    '''
+        Returns:
+            Initialized ``Subproblem``.
+        """
+        cfg = config if config is not None else SolverConfig(warmstart=False)
+        solver = create_solver_from_parts(
+            c=block.c,
+            A=block.A_block,
+            rhs=block.rhs,
+            senses=block.senses,
+            lb=block.lb,
+            ub=block.ub,
+            vtypes=block.vtypes,
+            var_names=block.var_names,
+            constr_names=block.constr_names,
+            config=cfg,
+            relax=relax,
+            obj_offset=0.0,
+            name=f"subproblem_{block.block_id}",
+        )
+        return cls(block=block, solver=solver, verbose=cfg.verbose)
+
+    def update_objective(self, phase: int, lambdas: np.ndarray) -> None:
+        """Updates the subproblem objective via sparse matrix-vector multiply.
+
+        * Phase 1 (Farkas pricing): ``min (A_master^T f_master)^T x``
+        * Phase 2 (Reduced-cost pricing): ``min (c - A_master^T lambda)^T x``
+
+        Args:
+            phase: Dantzig-Wolfe phase (1 or 2).
+            lambdas: 1D master dual vector of length ``master_size``.
+        """
+        lam = np.asarray(lambdas, dtype=np.float64).reshape(-1)
+        dual_contrib = np.asarray(self._a_master_t @ lam, dtype=np.float64)
+        new_c = dual_contrib if phase == 1 else self.block.c - dual_contrib
+        self.solver.set_objective(new_c)
+
+    def solve(self) -> Solution:
+        """Solves the subproblem with its current objective."""
+        if self.verbose:
+            print(f"\n----- DW Solve: Subproblem {self.block_id}")
+        return self.solver.optimize()
+
+    def project_to_master(self, x: np.ndarray) -> tuple[float, np.ndarray]:
+        """Projects a proposal ``x`` into master objective and constraint space.
+
+        Args:
+            x: Subproblem solution or ray vector of length ``num_vars``.
+
+        Returns:
+            Tuple ``(P, q_master)`` where ``P = c_j^T x`` and
+            ``q_master = A_master_j @ x``.
+        """
+        obj_coeff = float(self.block.c @ x)
+        q_master = np.asarray(self.block.A_master @ x, dtype=np.float64)
+        return obj_coeff, q_master
+
+    def close(self) -> None:
+        """Releases native solver memory."""
+        self.solver.close()
+
+
+class Subproblems:
+    """Manages all independent pricing subproblems with optional threading."""
+
     def __init__(
-            self, 
-            verbose:bool = None, 
-            to_record: bool = None, 
-            to_relax: bool = None
-            ):
-        self.to_relax: bool = to_relax
-        
-        # Use parameters from user_conf.ini if not provided
-        if verbose is None:
-            self.verbose: bool = get_subp_verbose()
+        self,
+        subproblems: list[Subproblem],
+        parallel: bool = False,
+        max_workers: int | None = None,
+        record_stats: bool = True,
+    ) -> None:
+        """Initializes the subproblem collection.
+
+        Args:
+            subproblems: List of ``Subproblem`` instances in block order.
+            parallel: Whether to solve subproblems concurrently across threads.
+            max_workers: Optional cap on worker threads when ``parallel=True``.
+            record_stats: Whether to track per-block runtimes and iterations.
+        """
+        self.items = subproblems
+        self.n_subproblems = len(subproblems)
+        self.parallel = bool(parallel) and self.n_subproblems > 1
+        self.max_workers = max_workers
+        self.record_stats = bool(record_stats)
+
+        self.runtimes: dict[int, list[float]] = {
+            s.block_id: [] for s in subproblems
+        }
+        self.itercounts: dict[int, list[int]] = {
+            s.block_id: [] for s in subproblems
+        }
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=max_workers or self.n_subproblems)
+            if self.parallel
+            else None
+        )
+
+    @classmethod
+    def from_dw_problem(
+        cls,
+        dw_problem: DWProblem,
+        config: SolverConfig | None = None,
+        relax: bool = False,
+        parallel: bool = False,
+        max_workers: int | None = None,
+    ) -> Subproblems:
+        """Creates all pricing subproblems from a decomposed DWProblem.
+
+        When ``parallel=True`` and ``config.threads`` is unset, each subproblem
+        defaults to ``threads=1`` to avoid CPU core oversubscription.
+
+        Args:
+            dw_problem: Decomposed problem containing sparse blocks.
+            config: Optional ``SolverConfig`` shared by subproblems.
+            relax: Whether to relax subproblem integrality constraints.
+            parallel: Whether to solve subproblems concurrently across threads.
+            max_workers: Optional cap on worker threads.
+
+        Returns:
+            Initialized ``Subproblems`` collection.
+        """
+        base_cfg = (
+            config if config is not None else SolverConfig(warmstart=False)
+        )
+        if parallel and base_cfg.threads is None:
+            base_cfg = base_cfg.replace(threads=1)
+
+        items = [
+            Subproblem.from_block(block, config=base_cfg, relax=relax)
+            for block in dw_problem.blocks
+        ]
+        return cls(
+            subproblems=items,
+            parallel=parallel,
+            max_workers=max_workers,
+            record_stats=base_cfg.record,
+        )
+
+    def _record(self, block_id: int, solution: Solution) -> None:
+        if self.record_stats:
+            self.runtimes[block_id].append(solution.runtime)
+            self.itercounts[block_id].append(solution.itercount)
+
+    def solve_initial(self) -> list[Solution]:
+        """Solves all subproblems once using their original cost vectors."""
+        if self._executor is not None:
+            solutions = list(
+                self._executor.map(lambda s: s.solve(), self.items)
+            )
         else:
-            self.verbose: bool = verbose
-            
-        if to_record is None:
-            self.to_record: bool = get_gp_record()
+            solutions = [subp.solve() for subp in self.items]
+
+        for subp, sol in zip(self.items, solutions, strict=True):
+            self._record(subp.block_id, sol)
+        return solutions
+
+    def update_and_solve(
+        self,
+        phase: int,
+        lambdas: np.ndarray,
+    ) -> list[Solution]:
+        """Updates objectives using master duals and solves all subproblems.
+
+        Args:
+            phase: Dantzig-Wolfe phase (1 = Farkas, 2 = reduced cost).
+            lambdas: 1D master dual vector.
+
+        Returns:
+            List of ``Solution`` objects aligned with ``self.items``.
+        """
+
+        def _solve_one(subp: Subproblem) -> Solution:
+            subp.update_objective(phase, lambdas)
+            return subp.solve()
+
+        if self._executor is not None:
+            solutions = list(self._executor.map(_solve_one, self.items))
         else:
-            self.to_record: bool = to_record
+            solutions = [_solve_one(subp) for subp in self.items]
 
-        self.all_subproblems: list[Subproblem, ...] = None
-        self.n_subproblems: int = None
-        
-        # Track the statistics of each subproblem
-        self.runtimes: dict[int, list[float, ...]] = None
-        self.itercounts: dict[int, list[int, ...]] = None
-        
-    
-    def _record_opt_stats(self, block_id: int, runtime: int, itercount: float) -> None:
-        self.runtimes[block_id].append(runtime)
-        self.itercounts[block_id].append(itercount)
+        for subp, sol in zip(self.items, solutions, strict=True):
+            self._record(subp.block_id, sol)
+        return solutions
 
-
-    def fit(
-            self,
-            dw_problem: DWProblem,
-            warmstart: bool = None,
-            mipgap: float = None,
-            verbose: bool = None,
-            to_record: bool = None,
-            ) -> None:
-        ''' Chop the constraint matrix and create subproblems
-        '''
-        # Call subproblem creator
-        self.all_subproblems = []
-        self.runtimes = defaultdict(list)
-        self.itercounts = defaultdict(list)
-        
-        # Loop thru to create subproblems
-        for block_id in range(dw_problem.n_subproblems):
-
-            row_id = dw_problem.row_indices[block_id]
-            col_id = dw_problem.col_indices[block_id]
-            
-            subproblem = Subproblem.fit(
-                model = Subproblem.get_gp_model_from_dataframes(
-                    obj_coeffs = dw_problem.obj_coeffs.iloc[col_id.start: col_id.end],
-                    A = dw_problem.A.iloc[row_id.start: row_id.end, col_id.start: col_id.end],
-                    rhs = dw_problem.rhs.iloc[row_id.start: row_id.end],
-                    inequalities = dw_problem.inequalities.iloc[row_id.start: row_id.end],
-                    var_info = dw_problem.var_info.iloc[col_id.start: col_id.end],
-                    model_name = f'subproblem_{block_id}'
-                    ),
-                warmstart = warmstart,
-                mipgap = mipgap,
-                verbose = verbose,
-                to_relax = self.to_relax
-                )
-
-            # Record block specific information
-            subproblem.set_c_A(
-                cost_coeffs = dw_problem.obj_coeffs.iloc[col_id.start:col_id.end],
-                A_master = dw_problem.A.iloc[:dw_problem.master_size, col_id.start:col_id.end]
-                )
-            subproblem.set_id(block_id)
-            self.all_subproblems.append(subproblem)
-
-
-    def solve(self, dw_iter, record: DWRecord) -> None:
-        for block_id, subproblem in enumerate(self.all_subproblems):
-            if self.verbose:
-                print(f'\n----- DW Solve: Subproblem {block_id}\n')
-                
-            solution = subproblem.optimize()
-            if self.to_record:
-                self._record_opt_stats(block_id, subproblem.runtime, subproblem.itercount)
-            record.update(
-                Proposal.from_solution(
-                    solution,
-                    dw_iter,
-                    block_id
-                    ))
-    
-    
-    def update_solve(
-            self, 
-            dw_phase: int, 
-            dw_iter: int,
-            lambs: np.array, 
-            record: DWRecord
-            ) -> None:
-        ''' Call this method after the second DW iteration. We coupled
-        the update and optimize steps together to save the overhead from using
-        two for loops.
-        '''
-        for block_id, subproblem in enumerate(self.all_subproblems):
-            subproblem.update_c(dw_phase, lambs)
-            
-            if self.verbose:
-                print(f'\n----- DW Solve: Subproblem {block_id}\n')
-            solution = subproblem.optimize()
-            record.add_subproblem_objval(solution.objval)
-            
-            if self.to_record:
-                self._record_opt_stats(block_id, subproblem.runtime, subproblem.itercount)
-            
-            record.update(
-                Proposal.from_solution(
-                    solution,
-                    dw_iter,
-                    block_id
-                    ))
-
-
-                    
+    def close(self) -> None:
+        """Shuts down any worker pool and releases all subproblem solvers."""
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        for subp in self.items:
+            subp.close()

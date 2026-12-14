@@ -1,243 +1,263 @@
+"""Restricted Master Problem (RMP) wrapper for Dantzig-Wolfe Decomposition."""
+
 from __future__ import annotations
 
-from gurobipy import GRB
-import gurobipy as gp
-import pandas as pd
+from dataclasses import dataclass
 
-from pypolp.config import (
-    get_master_timelimit,
-    get_master_verbose,
-    get_master_mipgap,
-    get_gp_record
-    )
+import numpy as np
+import scipy.sparse as sp
+
+from pypolp.config import SolverConfig
 from pypolp.dw.record import ProposalPQ
 from pypolp.functions import generate_convex_names
-from pypolp.optim import GurobipyOptimizer, Solution
+from pypolp.optim import (
+    Solution,
+    SolverBackend,
+    SolveStatus,
+    create_solver_from_parts,
+)
 from pypolp.problem_class import DWProblem
 
 
-class MasterProblem(GurobipyOptimizer):
+@dataclass(frozen=True, slots=True)
+class BetaColumn:
+    """Metadata linking an RMP column index to its subproblem proposal.
+
+    Attributes:
+        col_idx: Zero-based column index inside the RMP solver.
+        block_id: Subproblem block index.
+        dw_iter: Dantzig-Wolfe iteration at which the column was generated.
+        is_ray: Whether the column corresponds to an extreme ray.
+    """
+
+    col_idx: int
+    block_id: int
+    dw_iter: int
+    is_ray: bool
+
+
+class MasterProblem:
+    """Restricted Master Problem supporting sparse column generation.
+
+    Handles both instances with and without master-only variables uniformly
+    using any ``SolverBackend`` (HiGHS or Gurobi).
+    """
+
     def __init__(
-            self,
-            model: gp.Model,
-            mipgap: float,
-            timelimit: int,
-            verbose: bool,
-            ):
-        # Use parameters from user_conf.ini if not provided
-        if mipgap is None:
-            mipgap = get_master_mipgap()
-            
-        if verbose is None:
-            self.verbose: bool = get_master_verbose()
-        else:
-            self.verbose: bool = verbose
-            
-        super().__init__(
-            model = model,
-            warmstart = True,
-            mipgap = mipgap,
-            verbose = self.verbose,
-            to_record = get_gp_record,
-            to_relax = False
+        self,
+        solver: SolverBackend,
+        master_size: int,
+        n_subproblems: int,
+        num_mov: int,
+        mov_names: tuple[str, ...],
+        verbose: bool = False,
+    ) -> None:
+        """Initializes the Restricted Master Problem wrapper.
+
+        Args:
+            solver: Underlying LP/MILP solver backend.
+            master_size: Number of original master coupling constraints.
+            n_subproblems: Number of subproblem blocks (convexity constraints).
+            num_mov: Number of master-only variables (leading columns).
+            mov_names: Names of master-only variables.
+            verbose: Whether to print master solve headers.
+        """
+        self.solver = solver
+        self.master_size = int(master_size)
+        self.n_subproblems = int(n_subproblems)
+        self.num_mov = int(num_mov)
+        self.mov_names = mov_names
+        self.verbose = bool(verbose)
+
+        self.beta_columns: list[BetaColumn] = []
+        self.phase: int = 1
+        self.status: SolveStatus = SolveStatus.OTHER
+        self.objval: float | None = None
+        self.runtimes: list[float] = []
+        self.itercounts: list[int] = []
+
+    @classmethod
+    def from_dw_problem(
+        cls,
+        dw_problem: DWProblem,
+        config: SolverConfig | None = None,
+    ) -> MasterProblem:
+        """Constructs the initial RMP (master constraints + convexity rows).
+
+        Args:
+            dw_problem: Decomposed problem containing ``MasterData``.
+            config: Optional ``SolverConfig`` for the master solver.
+
+        Returns:
+            An initialized ``MasterProblem`` ready for column addition.
+        """
+        cfg = (
+            config
+            if config is not None
+            else SolverConfig(warmstart=True, timelimit=600.0)
+        )
+        m_data = dw_problem.master
+        n_subp = dw_problem.n_subproblems
+        m_master = m_data.num_constrs
+
+        convex_names = generate_convex_names(n_subp)
+        rhs = np.concatenate((m_data.rhs, np.ones(n_subp, dtype=np.float64)))
+        senses = np.concatenate(
+            (m_data.senses, np.full(n_subp, "E", dtype="<U1"))
+        )
+        constr_names = m_data.constr_names + tuple(convex_names)
+
+        if m_data.has_mov:
+            zero_convex = sp.csc_matrix(
+                (n_subp, m_data.num_mov), dtype=np.float64
             )
-        
-        if timelimit is None:
-            self.timelimit: int = get_master_timelimit()
-        self.model.setParam('timelimit', self.timelimit)
-        
-        # Other add-on attributes from GurobipyOptimizers
-        self.has_mov: bool = None
-        self.phase: int = None
-        self.runtimes: list[float, ...] = None
-        self.itercounts: list[int, ...] = None
-    
-    
-    def _add_col(self, proposal_pq: ProposalPQ) -> None:
-        ''' Add a new column from a proposal. P is a scalar of the objective coefficient.
-        Q is a vector of coefficients in the A matrix.
-        '''
-        if not (len(proposal_pq.Q) == self.model.getAttr('numconstrs')):
-            raise ValueError(
-                'The shape of Q does not match the number of constraints in the master problem.')
-        
-        varname = f'B({proposal_pq.block_id},{proposal_pq.dw_iter})'
-        # A ray may get scaled by the weight variable without an upperbound.
-        if not proposal_pq.is_ray:
-            self.model.addVar(
-                lb = 0, 
-                obj = proposal_pq.P.iloc[0], 
-                vtype = GRB.CONTINUOUS, 
-                name = varname,
-                column = gp.Column(proposal_pq.Q, self.model.getConstrs())
-                )
+            a_init = sp.vstack([m_data.A_mov, zero_convex], format="csc")
         else:
-            # Defining 1 as the upper bound will mess up the dual variables
-            self.model.addVar(
-                lb = 0,
-                obj = proposal_pq.P, 
-                vtype = GRB.CONTINUOUS, 
-                name = varname,
-                column = gp.Column(proposal_pq.Q, self.model.getConstrs())
+            a_init = sp.csc_matrix((m_master + n_subp, 0), dtype=np.float64)
+
+        solver = create_solver_from_parts(
+            c=m_data.c_mov,
+            A=a_init,
+            rhs=rhs,
+            senses=senses,
+            lb=m_data.lb_mov,
+            ub=m_data.ub_mov,
+            vtypes=m_data.vtypes_mov,
+            var_names=m_data.var_names_mov,
+            constr_names=constr_names,
+            config=cfg,
+            relax=False,
+            obj_offset=0.0,
+            name="master",
+        )
+
+        return cls(
+            solver=solver,
+            master_size=m_master,
+            n_subproblems=n_subp,
+            num_mov=m_data.num_mov,
+            mov_names=m_data.var_names_mov,
+            verbose=cfg.verbose,
+        )
+
+    def add_columns(self, pending_pqs: list[ProposalPQ]) -> int:
+        """Adds all staged sparse columns into the RMP and clears the queue.
+
+        Args:
+            pending_pqs: Mutable list of staged ``ProposalPQ`` columns.
+
+        Returns:
+            Number of columns added.
+        """
+        added = 0
+        for pq in pending_pqs:
+            varname = f"B({pq.block_id},{pq.dw_iter})"
+            col_idx = self.solver.add_column(
+                obj=pq.obj_coeff,
+                row_indices=pq.row_indices,
+                row_values=pq.row_values,
+                lb=0.0,
+                ub=np.inf,
+                vtype="C",
+                name=varname,
+            )
+            self.beta_columns.append(
+                BetaColumn(
+                    col_idx=col_idx,
+                    block_id=pq.block_id,
+                    dw_iter=pq.dw_iter,
+                    is_ray=pq.is_ray,
                 )
-        
-        
-    def add_cols_from(self, current_PQs: list[ProposalPQ, ...]) -> None:
-        ''' Add new columns using extreme points/rays from the subproblems.
-        '''
-        while current_PQs:
-            proposal_pq = current_PQs.pop()
-            self._add_col(proposal_pq)
-        self.model.update()
-        
+            )
+            added += 1
+        pending_pqs.clear()
+        return added
 
     def solve(self) -> Solution:
-        if self.verbose:
-            print('\n----- DW Solve: Master Problem\n')
-        solution = self.optimize()
+        """Solves the RMP and updates phase, status, and recorded stats.
 
-        if self.model.status == 3: # Infeasible
+        Returns:
+            ``Solution`` from the underlying solver backend.
+        """
+        if self.verbose:
+            print("\n----- DW Solve: Master Problem")
+
+        solution = self.solver.optimize()
+        self.status = solution.status
+        self.objval = solution.objval
+
+        if solution.status == SolveStatus.INFEASIBLE:
             self.phase = 1
-        elif self.model.status == 2: # Optimal
+        elif solution.status == SolveStatus.OPTIMAL:
             self.phase = 2
-        elif self.model.status == 9: # Hit time limit
+        elif solution.status == SolveStatus.TIME_LIMIT:
             pass
         else:
-            raise RuntimeError(f'Gurobi terminated with status {self.model.status}')
-        
-        # GurobiOptimizer has the record attribute
-        if self.to_record:
-            if not self.runtimes:
-                self.runtimes = [self.runtime]
-                self.itercounts = [self.itercount]
-            else:
-                self.runtimes.append(self.runtime)
-                self.itercounts.append(self.itercount)
-        
+            raise RuntimeError(
+                f"Master solver terminated with status {solution.status.value}."
+            )
+
+        if self.solver.config.record:
+            self.runtimes.append(solution.runtime)
+            self.itercounts.append(solution.itercount)
+
         return solution
-    
-    
+
+    def get_duals(self) -> tuple[np.ndarray, np.ndarray]:
+        """Returns split dual vectors ``(lambdas, alphas)``.
+
+        In Phase II, ``lambdas`` are the optimal master-constraint duals and
+        ``alphas`` are the convexity-constraint duals. In Phase I, they are
+        the corresponding components of the canonical Farkas dual ray.
+
+        Returns:
+            Tuple ``(lambdas, alphas)`` of 1D float64 arrays.
+        """
+        duals = self.solver.get_duals()
+        return duals[: self.master_size], duals[self.master_size :]
+
+    def get_primal(self) -> np.ndarray:
+        """Returns the primal vector (master-only vars followed by betas)."""
+        return self.solver.get_primal()
+
     def convert_betas_to_binary(self) -> None:
-        ''' Change the beta variables to integer and re-optimize.
-        '''
-        for gp_var in self.model.getVars():
-            if gp_var.varname.startswith('B('):
-                gp_var.setAttr('VType', GRB.INTEGER)
-        self.model.update()
+        """Converts all extreme-point weight variables to binary in batch."""
+        point_cols = np.array(
+            [bc.col_idx for bc in self.beta_columns if not bc.is_ray],
+            dtype=np.int32,
+        )
+        if point_cols.size > 0:
+            self.solver.set_var_types(point_cols, ["B"] * int(point_cols.size))
 
-    
-    def set_betas_to_one(self, max_betas: list[str]) -> None:
-        """Set the beta variables to 1."""
-        for gp_var in self.model.getVars():
-            varname = gp_var.varname
-            if varname.startswith("B("):
-                gp_var.setAttr("VType", GRB.INTEGER)
-                if (varname in max_betas) and (gp_var.X > 0.5):
-                    gp_var.setAttr("lb", 1)
-                    gp_var.setAttr("ub", 1)
-        self.model.update()
-                
-    
-    @staticmethod
-    def _get_rhs_inequality_dataframes(dw_problem: DWProblem) -> tuple[pd.DataFrame]:
-        ''' Return two dataframes to define the convexity constraints:
-            b-vector (or right-hand side) and the inequality signs.
-        '''
-        convex_names: list[str, ...] = generate_convex_names(dw_problem.n_subproblems)
-        # The RHS of convexity constraints is 1
-        rhs_convex = pd.DataFrame(
-            [1 for _ in range(dw_problem.n_subproblems)],
-            index = convex_names,
-            columns = ['value']
-            )
-        # The sign of convexity constraints is the equality
-        ineq_convex = pd.DataFrame(['E']*dw_problem.n_subproblems, index=convex_names, columns=['value'])
-        
-        rhs = pd.concat(
-            [dw_problem.rhs[:dw_problem.master_size], rhs_convex],
-            axis = 0
-            )
-        inequality = pd.concat(
-            [dw_problem.inequalities[:dw_problem.master_size], ineq_convex],
-            axis = 0
-            )
-        return rhs, inequality
-    
-    
-    @classmethod
-    def _get_master_model(cls, dw_problem: DWProblem) -> gp.Model:
-        ''' The master model contains blank objective function and blank A matrix.
-        Although the constraints are originally empty, we will add new columns to them.
-        Here, we need placeholders for the original constraints and the convexity constraints.
-        Note that we must define the  signs and the RHS for these placeholders.
-        '''
-        rhs, inequality = cls._get_rhs_inequality_dataframes(dw_problem)
-        
-        model = gp.Model('master')
-        model.addConstrs(0==0 for _ in range(dw_problem.n_subproblems))
-        model.setAttr('rhs', model.getConstrs(), rhs)
-        model.setAttr('sense', model.getConstrs(), inequality)
-        model.setAttr('constrname', model.getConstrs(), rhs.index)
-        model.update()
-        return model
-    
-    
-    @classmethod
-    def _get_master_model_with_mov(cls, dw_problem: DWProblem) -> gp.Model:
-        ''' Create a model of the master problem given master-only variables.
-        The objective function and the constraint matrix contain master-only variables.
-        Note that we also have the convexity constraints.
-        '''
-        
-        # The master-only variables are specified by the last component of col_indices
-        col_id = dw_problem.col_indices[-1]
-        
-        obj_coeffs = dw_problem.obj_coeffs.iloc[col_id.start:]
-        A = dw_problem.A.iloc[:dw_problem.master_size, col_id.start:]
-        var_info = dw_problem.var_info.iloc[col_id.start:]
-        
-        # Create the section for convexity constraints
-        rhs, inequality = cls._get_rhs_inequality_dataframes(dw_problem)
-        
-        A_convex = pd.DataFrame(
-            0,
-            index = generate_convex_names(dw_problem.n_subproblems),
-            columns = A.columns
-            )
-        A = pd.concat(
-            [A, A_convex],
-            axis=0
-            )
-        return cls.get_gp_model_from_dataframes(
-            obj_coeffs = obj_coeffs,
-            A = A,
-            rhs = rhs,
-            inequalities = inequality,
-            var_info = var_info,
-            model_name = 'master'
-            )
-    
-    
-    @classmethod
-    def fit(
-            cls,
-            dw_problem: DWProblem,
-            mipgap: float = None,
-            timelimit: int = None,
-            verbose: bool = None
-            ) -> MasterProblem:
-        # When there are no master-only variables, the master problem is empty
-        # but with placeholder for constraints.
-        has_mov = dw_problem.check_has_check_master_only_vars()
-        if not has_mov:
-            model: gp.Model = cls._get_master_model(dw_problem=dw_problem)
-        else:
-            model: gp.Model = cls._get_master_model_with_mov(dw_problem=dw_problem)
-        
-        return cls(
-            model = model,
-            mipgap = mipgap,
-            timelimit = timelimit,
-            verbose = verbose,
-            )
+    def fix_rounded_betas(self, threshold: float = 0.5) -> None:
+        """Converts betas to binary and fixes the largest beta > threshold to 1.
 
+        Args:
+            threshold: Minimum fractional weight required to fix a block's
+                dominant proposal weight to 1.0.
+        """
+        primal = self.get_primal()
+        self.convert_betas_to_binary()
+
+        best_per_block: dict[int, tuple[float, int]] = {}
+        for bc in self.beta_columns:
+            if bc.is_ray:
+                continue
+            val = float(primal[bc.col_idx])
+            prev = best_per_block.get(bc.block_id)
+            if prev is None or val > prev[0]:
+                best_per_block[bc.block_id] = (val, bc.col_idx)
+
+        cols_to_fix = [
+            col_idx
+            for val, col_idx in best_per_block.values()
+            if val > threshold
+        ]
+        if cols_to_fix:
+            idx_arr = np.asarray(cols_to_fix, dtype=np.int32)
+            vals_arr = np.ones(idx_arr.size, dtype=np.float64)
+            self.solver.fix_vars(idx_arr, vals_arr)
+
+    def close(self) -> None:
+        """Releases native solver resources."""
+        self.solver.close()

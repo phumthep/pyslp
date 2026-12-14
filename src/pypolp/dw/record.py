@@ -1,175 +1,166 @@
-import typing
-from collections import defaultdict
+"""Proposal tracking and sparse column staging for Dantzig-Wolfe."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np
-import pandas as pd
 
-from pypolp.config import get_dw_verbose
 from pypolp.optim import Proposal
-from pypolp.problem_class import DWProblem
 
 
-@dataclass
+@dataclass(slots=True)
 class ProposalPQ:
-    P: np.array
-    Q: np.array
+    """Sparse master-problem column derived from a subproblem proposal.
+
+    Attributes:
+        obj_coeff: Scalar master objective coefficient ``c_j^T x``.
+        row_indices: 1D int32 array of nonzero row indices in the RMP
+            (master coupling rows plus optional convexity row).
+        row_values: 1D float64 array of matching nonzero coefficients.
+        dw_iter: Dantzig-Wolfe iteration when the proposal was generated.
+        block_id: Zero-based subproblem block index.
+        is_ray: True when derived from an unbounded subproblem ray.
+    """
+
+    obj_coeff: float
+    row_indices: np.ndarray
+    row_values: np.ndarray
     dw_iter: int
     block_id: int
     is_ray: bool
 
 
-
 class DWRecord:
-    ''' Class to keep track of the proposals. Records only unique proposals.
-    
-    Example: subproblem_1 yields new solution on dw_ter 1, 3, and 4.
-    subproblem_2 yields new solution on the first dw iteration.
-    
-    Structure of proposals:
-    {
-     subproblem_1: [Proposal, Proposal, Proposal],
-     subproblem_2: [Proposal]
-     }
-    
-    Structure of proposal_ids:
-    {
-     subproblem_1: [1, 3, 4],
-     subproblem_2: [1]
-     }
-    
-    '''
-    def __init__(self, verbose: bool =None):
-        if not verbose:
-            self.verbose: bool = get_dw_verbose()
-        
-        # Keep the proposal objects of each subproblem
-        self.proposals: dict[int: list[Proposal, ...]] = None
-        
-        # Track the dw iteration number of each proposal
-        self.proposal_ids: dict[list[int, ...]] = None
-        
-        # The master will collect the new_proposals from this list.
-        # The list is emptied afterwards.
-        # TODO: Modify this to Pool when do multiprocessing
-        self.current_PQs: list[ProposalPQ, ...] = None
-        
-        # Need info to reformulate proposal into Ps and Qs
-        self.cjs: dict[int: list[pd.DataFrame, ...]] = None
-        self.Ajs: dict[int: list[pd.DataFrame, ...]] = None
-        self.n_subproblems: int = None
-        self.col_indices: list[typing.NamedTuple[int, int], ...]
-        self.varnames: list['str', ...]
-        
-        # Save the reduced costs to calculate the lower bound of RMP
-        self.subproblem_objvals: list[float, ...] = None
-        self.dual_bounds: list[float, ...] = None
-        self.primal_objvals: list[float, ...] = None
-        
+    """Tracks unique subproblem proposals and Dantzig-Wolfe convergence history.
 
-    def _update_proposals(self, proposal: Proposal) -> None:
-        self.proposals[proposal.block_id].append(proposal)
-        self.proposal_ids[proposal.block_id].append(proposal.dw_iter)
-        
-        
-    def _convert_to_pq(self, proposal: Proposal) -> ProposalPQ:
-        X = proposal.X
-        block_id = proposal.block_id
-        
-        cj = self.cjs[block_id]
-        Aj = self.Ajs[block_id]
-        
-        P = np.matmul(cj.T, X)
-        
-        # The convex coeff is 1 for a point and 0 for a ray
-        convex_coeffs = np.zeros(self.n_subproblems)
+    Uses O(1) dictionary storage for proposal lookup and rounded-vector hashing
+    for O(1) deduplication, without duplicating problem constraint matrices.
+    """
+
+    def __init__(
+        self,
+        n_subproblems: int,
+        master_size: int,
+        verbose: bool = False,
+        dedup_decimals: int = 8,
+        zero_tol: float = 1e-12,
+    ) -> None:
+        """Initializes an empty DWRecord for a decomposed problem.
+
+        Args:
+            n_subproblems: Number of subproblem blocks.
+            master_size: Number of master coupling constraints.
+            verbose: Whether to print log messages when columns are staged.
+            dedup_decimals: Decimal places used when hashing proposals for
+                O(1) duplicate detection.
+            zero_tol: Entries with ``|val| <= zero_tol`` are omitted from
+                sparse master columns.
+        """
+        self.n_subproblems = int(n_subproblems)
+        self.master_size = int(master_size)
+        self.verbose = bool(verbose)
+        self._dedup_decimals = int(dedup_decimals)
+        self._zero_tol = float(zero_tol)
+
+        self.proposals: dict[tuple[int, int], Proposal] = {}
+        self.pending_pqs: list[ProposalPQ] = []
+        self.primal_objvals: list[float] = []
+        self.dual_bounds: list[float] = []
+
+        self._seen_keys: list[set[tuple[bool, bytes]]] = [
+            set() for _ in range(self.n_subproblems)
+        ]
+
+    def _proposal_key(self, proposal: Proposal) -> tuple[bool, bytes]:
+        """Builds a hashable O(1) deduplication key for a proposal vector."""
+        rounded = np.round(proposal.x, decimals=self._dedup_decimals)
+        # Normalize -0.0 to +0.0 so byte representations match.
+        rounded[rounded == 0.0] = 0.0
+        return (proposal.is_ray, rounded.tobytes())
+
+    def _build_sparse_pq(
+        self,
+        proposal: Proposal,
+        obj_coeff: float,
+        q_master: np.ndarray,
+    ) -> ProposalPQ:
+        """Converts a proposal and master projection into a sparse column."""
+        q_arr = np.asarray(q_master, dtype=np.float64).reshape(-1)
+        nz_idx = np.flatnonzero(np.abs(q_arr) > self._zero_tol).astype(np.int32)
+        nz_vals = q_arr[nz_idx]
+
         if not proposal.is_ray:
-            convex_coeffs[proposal.block_id] = 1
-        else:
-            convex_coeffs[proposal.block_id] = 0
-        Q = np.matmul(Aj, X)
-        Q = np.r_[Q, convex_coeffs]
-        
-        proposal_pq = ProposalPQ(
-            P = P,
-            Q = Q,
-            dw_iter = proposal.dw_iter,
-            block_id = proposal.block_id,
-            is_ray = proposal.is_ray
+            convex_row = np.array(
+                [self.master_size + proposal.block_id], dtype=np.int32
             )
-        return proposal_pq
-        
-        
-    def _add_pq(self, proposal = Proposal) -> None:
-        proposal_pq = self._convert_to_pq(proposal)
-        if self.verbose:
-            print(f'DW Solve: Added B({proposal.block_id}, {proposal.dw_iter})')
-        self.current_PQs.append(proposal_pq)
-        
-
-    def fit(self, dw_problem: DWProblem) -> None:
-        self.proposals = defaultdict(list)
-        self.proposal_ids = defaultdict(list)
-        
-        # TODO: Modify this to Pool when do multiprocessing
-        self.current_PQs = []
-        
-        self.subproblem_objvals = []
-        self.dual_bounds = []
-        self.primal_objvals = []
-        
-        self.cjs = []
-        self.Ajs = [] # Coefficients in the master block NOT the subproblem block
-        
-        self.n_subproblems = dw_problem.n_subproblems
-        self.col_indices = dw_problem.col_indices
-        self.varnames = list(dw_problem.A.columns)
-        
-        # Decompose
-        for block_id in range(dw_problem.n_subproblems):
-            col_id = dw_problem.col_indices[block_id]
-            cj = dw_problem.obj_coeffs.iloc[col_id.start:col_id.end]
-            Aj = dw_problem.A.iloc[:dw_problem.master_size, col_id.start:col_id.end]
-            self.cjs.append(cj)
-            self.Ajs.append(Aj)
-            
-
-    def check_unique(self, proposal: Proposal) -> bool:
-        block_id = proposal.block_id
-        if proposal in self.proposals[block_id]:
-            return False
+            convex_val = np.array([1.0], dtype=np.float64)
+            row_indices = np.concatenate((nz_idx, convex_row))
+            row_values = np.concatenate((nz_vals, convex_val))
         else:
-            return True
-    
-    
-    def update(self, proposal: Proposal) -> None:
-        ''' Update the record only when this is the first DW interation
-        or the subproblem's proposal is unique.
-        '''
-        if proposal.dw_iter == 0 or self.check_unique(proposal):
-            self._update_proposals(proposal)
-            self._add_pq(proposal)
-            
-        
-    def add_subproblem_objval(self, objval_j: float) -> None:
-        self.subproblem_objvals.append(objval_j)
-        
-        
-    def reset_subproblem_objvals(self) -> None:
-        self.subproblem_objvals = []
-        
-        
-    def add_primal_objval(self, objval_master: float) -> None:
-        self.primal_objvals.append(objval_master)
-        
-        
+            row_indices = nz_idx
+            row_values = nz_vals
+
+        return ProposalPQ(
+            obj_coeff=float(obj_coeff),
+            row_indices=row_indices,
+            row_values=row_values,
+            dw_iter=proposal.dw_iter,
+            block_id=proposal.block_id,
+            is_ray=proposal.is_ray,
+        )
+
+    def add_proposal(
+        self,
+        proposal: Proposal,
+        obj_coeff: float,
+        q_master: np.ndarray,
+        force: bool = False,
+    ) -> bool:
+        """Records a proposal and stages its sparse master column if unique.
+
+        Args:
+            proposal: Subproblem extreme point or ray.
+            obj_coeff: Scalar ``c_j^T x`` objective coefficient.
+            q_master: 1D array ``A_j x`` of length ``master_size``.
+            force: If True, skip duplicate checking (e.g., initial iteration).
+
+        Returns:
+            True if the proposal was added, False if it was a duplicate.
+        """
+        key = self._proposal_key(proposal)
+        seen = self._seen_keys[proposal.block_id]
+        if not force and key in seen:
+            return False
+
+        seen.add(key)
+        self.proposals[(proposal.block_id, proposal.dw_iter)] = proposal
+        pq = self._build_sparse_pq(proposal, obj_coeff, q_master)
+        self.pending_pqs.append(pq)
+        if self.verbose:
+            kind = "ray" if proposal.is_ray else "point"
+            print(
+                f"DW Solve: Staged {kind} "
+                f"B({proposal.block_id}, {proposal.dw_iter})"
+            )
+        return True
+
+    def get_proposal(self, block_id: int, dw_iter: int) -> Proposal:
+        """Retrieves a stored proposal in O(1) time.
+
+        Args:
+            block_id: Zero-based subproblem block index.
+            dw_iter: Iteration at which the proposal was generated.
+
+        Returns:
+            The stored ``Proposal``.
+        """
+        return self.proposals[(block_id, dw_iter)]
+
+    def add_primal_objval(self, objval: float) -> None:
+        """Appends a Phase II RMP objective value."""
+        self.primal_objvals.append(float(objval))
+
     def add_dual_bound(self, dual_bound: float) -> None:
-        self.dual_bounds.append(dual_bound)
-        
-        
-    def get_proposal(self, dw_iter:int, block_id:int) -> Proposal:
-        # Get the position of i in the list
-        proposal_idx = self.proposal_ids[block_id].index(dw_iter)
-        return self.proposals[block_id][proposal_idx]
-
-
+        """Appends a Phase II Lagrangian dual lower bound."""
+        self.dual_bounds.append(float(dual_bound))

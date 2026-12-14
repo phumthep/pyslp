@@ -1,298 +1,537 @@
+"""Dantzig-Wolfe Decomposition algorithm manager."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
 import numpy as np
 import pandas as pd
 
-from pypolp.config import (
-    get_dw_max_iter,
-    get_dw_improve,
-    get_dw_rmpgap,
-    get_dw_recover_integer,
-    get_dw_verbose,
-    get_master_timelimit
-    )
+from pypolp.config import DWConfig
 from pypolp.dw.master import MasterProblem
 from pypolp.dw.record import DWRecord
 from pypolp.dw.subproblems import Subproblems
+from pypolp.optim import Proposal, Solution, SolveStatus
 from pypolp.problem_class import DWProblem
 
 
+@dataclass(slots=True)
+class DWResult:
+    """Summary returned by ``DantzigWolfe.solve()``.
+
+    Attributes:
+        status: Final optimization status (``OPTIMAL``, ``INFEASIBLE``, etc.).
+        objval: Final master objective value (including ``obj_offset``).
+        dual_bound: Best valid Lagrangian lower bound achieved in Phase II.
+        rmp_gap: Final relative gap between RMP objective and dual bound (%).
+        iterations: Number of master iterations executed.
+        x: Reconstructed primal solution in ``var_names`` order.
+        var_names: Original variable names aligned with ``x``.
+        primal_objvals: Per-iteration Phase II primal objective trajectory.
+        dual_bounds: Per-iteration Phase II dual bound trajectory.
+        master_runtime: Cumulative solver time spent in the master (seconds).
+        subproblem_runtime: Cumulative solver time across subproblems (seconds).
+    """
+
+    status: SolveStatus
+    objval: float
+    dual_bound: float
+    rmp_gap: float
+    iterations: int
+    x: np.ndarray
+    var_names: tuple[str, ...]
+    primal_objvals: list[float]
+    dual_bounds: list[float]
+    master_runtime: float
+    subproblem_runtime: float
+
+    def to_dataframe(self) -> pd.DataFrame:
+        """Returns the reconstructed primal solution as a Pandas DataFrame."""
+        df = pd.DataFrame({"value": self.x}, index=pd.Index(self.var_names))
+        df.index.name = "name"
+        return df
+
 
 class DantzigWolfe:
-    ''' A manager of the Dantzig-Wolfe implementation.
-    '''
-    def __init__(
-            self,
-            max_iter: int = None,
-            dw_improve: float = None,
-            dw_rmpgap: float = None,
-            recover_integer: bool = None,
-            master_timelimit: int = None,
-            relax_subproblems: bool = None
-            ):
-        
-        self.dw_verbose: bool = get_dw_verbose()
-        self.relax_subproblems: bool = relax_subproblems
-        
-        # Use parameters from user_conf.ini if not provided
-        if max_iter is None:
-            self.MAXITER: int = get_dw_max_iter()
-        else:
-            self.MAXITER: int = max_iter
-            
-        if dw_improve is None:
-            self.DWIMPROVE: float = get_dw_improve()
-        else:
-            self.DWIMPROVE: float = dw_improve
-            
-        if dw_rmpgap is None:
-            self.RMPGAP: float = get_dw_rmpgap()
-        else:
-            self.RMPGAP: float = dw_rmpgap
-        
-        # The default is not to recover an integer solution
-        # We recover an integer solution by reoptimizing the master problem
-        # with binary weights.
-        if recover_integer is None:
-            self.RECOVER_INTEGER: bool = get_dw_recover_integer()
+    """Dantzig-Wolfe Decomposition solver with optional dual stabilization.
 
-        self.subproblems: Subproblems = None
-        self.n_subproblems: int = None
-        
-        self.master_problem: MasterProblem = None
-        self.master_size: int = None
+    Example:
+        ```python
+        config = DWConfig(max_iter=100, stabilization_alpha=0.2)
+        with DantzigWolfe(config) as dw:
+            dw.fit(dw_problem)
+            result = dw.solve()
+        ```
+    """
+
+    def __init__(self, config: DWConfig | None = None) -> None:
+        """Initializes the Dantzig-Wolfe manager.
+
+        Args:
+            config: Algorithm and solver configuration. Defaults to
+                ``DWConfig()`` (HiGHS backend).
+        """
+        self.config: DWConfig = config if config is not None else DWConfig()
+
+        self.master_problem: MasterProblem | None = None
+        self.subproblems: Subproblems | None = None
+        self.record: DWRecord | None = None
+
+        self._dw_problem: DWProblem | None = None
+        self._obj_offset: float = 0.0
+        self._block_var_offsets: list[tuple[int, int]] = []
+        self._var_names: tuple[str, ...] = ()
 
         self.phase: int = 1
-        self.dw_iter: int = None # Record the final number of iterations
+        self.dw_iter: int = 0
+        self.rmp_gap: float = np.inf
+        self.dual_bound: float = -np.inf
+        self.incre_improve: float = np.inf
+        self.solve_as_binary: bool = False
 
-        self.solve_as_binary: bool = False # Update to true when we solve as binary
-        self.rmpgap: float = None # The gap between RMP and its dual
-        self.incre_improve: float = None # incremental improvement of the DW algorithm
+    def fit(self, dw_problem: DWProblem) -> DantzigWolfe:
+        """Builds master and subproblem solvers and runs initial iteration 0.
 
+        Args:
+            dw_problem: Sparse decomposed problem.
 
-    def fit(self, dw_problem: DWProblem, record: DWRecord) -> None:
-        # If there are master-only variables, then the master will contain those.
-        # Otherwise, the master is an empty model.
-        self.master_size = dw_problem.master_size
-        self.master_problem = MasterProblem.fit(dw_problem)
-        
-        # We construct the master problem using proposals from the subproblems.
-        # The master problem will collect proposals from subproblem as the first
-        # step inside the following for loop.
-        # Note that here is the zero-th iteration.
-        self.subproblems = Subproblems(to_relax=self.relax_subproblems)
-        self.subproblems.fit(dw_problem)
-        self.n_subproblems = self.subproblems.n_subproblems
-        
-        # In the beginning, solve the subproblems using their original
-        # cost coefficients
-        if self.dw_verbose:
-            print(f'\n\n==== DW ITER 0 Phase {self.phase} ====')
-        self.subproblems.solve(dw_iter=0, record=record)
-        
-    
-    def solve(self, record: DWRecord) -> None:
-        objval_old = np.inf
-        total_reduced_cost = -np.inf
-        dual_bound = -np.inf
-        
-        for dw_iter in range(1, self.MAXITER+1):
-            # An iteration is counted when the master problem is optimize.
-            if self.dw_verbose:
-                print(f'\n\n==== DW ITER {dw_iter} Phase {self.phase} ====')
-            # Populate the master problem with new columns
-            self.master_problem.add_cols_from(record.current_PQs)
-            _ = self.master_problem.solve()
-            
-            # Update the parameters
-            self.phase = self.master_problem.phase
-            duals = self.master_problem.get_duals()
-            lambs = duals[:self.master_size].reshape(-1, 1)
-            alphas = duals[self.master_size:]
+        Returns:
+            ``self`` for convenient method chaining.
+        """
+        self.close()
+        self._dw_problem = dw_problem
+        self._obj_offset = dw_problem.obj_offset
+        self._var_names = dw_problem.var_names
 
-            # Decide whether to terminate only when we are in Phase 2
-            if self.phase == 2:
-                record.add_primal_objval(self.master_problem.objval)
-                
-                # Terminate if a condition is met
-                # 1) If the change in objval is below a threshold
-                objval_new = abs(self.master_problem.objval)
-                # Prevent division by zero
-                if objval_new == 0:
-                    objval_new += 1e-6
-                # Add 0.0001 to the denominator to prevent division by zero
-                percent_incre_improve = abs((objval_new - objval_old)) / (0.0001 + objval_new) * 100
-                objval_old = objval_new
-                if percent_incre_improve <= self.DWIMPROVE:
-                    print(f'\nTerminate DW: Improvement is less than tolerance: {round(percent_incre_improve, 4)} %')
-                    break
-                
-                # 2) If the lower bound improvement is less than threshold
-                reduced_costs = [ck - alpha_k for ck,alpha_k in zip(record.subproblem_objvals, alphas)]
-                # Only consider negative reduced costs when picking a variable to enter
-                # reduced_costs = [rc for rc in reduced_costs if rc < 0]
-                new_total_reduced_cost = sum(reduced_costs)
-                
-                # If we do not get new extreme points/rays, then break
-                if total_reduced_cost != new_total_reduced_cost:
-                    total_reduced_cost = new_total_reduced_cost
-                else:
-                    print('\nTerminate DW: No new proposal from subproblems')
-                    break
-                
-                # dual_bound is zero at the first iteration
-                if dw_iter > 1:
-                    dual_bound = objval_new + total_reduced_cost
-                record.add_dual_bound(dual_bound)
-                
-                # rmpgap is in percent. Add 0.0001 to the denominator to prevent division by zero
-                rmpgap = abs(dual_bound - objval_new)/(0.0001 + abs(dual_bound))*100 
-                # total_reduced_cost is zero at the first iteration
-                if rmpgap <= self.RMPGAP:
-                    print(f'\nTerminate DW: RMPGap is less than tolerance: {round(rmpgap, 4)} %')
-                    break
-                # Remove all current objective values from record
-                record.reset_subproblem_objvals()
-                
-                if self.dw_verbose:
-                    print(f'{"DW Solve: Incre. improve:":<25} {round(percent_incre_improve, 4)} %')
-                    print(f'{"DW Solve: RMPGap:":<25} {round(rmpgap, 4)} %')
-                
-            if dw_iter == self.MAXITER:
-                print(f'\nTerminate DW: Reached max iteration: {self.MAXITER}')
-            self.subproblems.update_solve(self.phase, dw_iter, lambs, record)
-        
-        # Produce an error if we have not reached Phase 2 after reaching the max iteration.
-        if not self.phase == 2:
-            raise ValueError('DantzigWolfe has not entered phase II.')
-        
-        # Record the statistics
-        self.dw_iter = dw_iter
-        if not self.solve_as_binary:
-            self.rmpgap = rmpgap
-            self.incre_improve = percent_incre_improve
+        offsets: list[tuple[int, int]] = []
+        cursor = 0
+        for block in dw_problem.blocks:
+            offsets.append((cursor, cursor + block.num_vars))
+            cursor += block.num_vars
+        self._block_var_offsets = offsets
 
+        self.record = DWRecord(
+            n_subproblems=dw_problem.n_subproblems,
+            master_size=dw_problem.master_size,
+            verbose=self.config.verbose,
+        )
+        self.master_problem = MasterProblem.from_dw_problem(
+            dw_problem, config=self.config.master
+        )
+        self.subproblems = Subproblems.from_dw_problem(
+            dw_problem,
+            config=self.config.subproblem,
+            relax=self.config.relax_subproblems,
+            parallel=self.config.parallel_subproblems,
+            max_workers=self.config.max_workers,
+        )
 
-    def _get_master_vars(self) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
-        ''' Return the master variables, master only variables, and the index of master only variables.'''
-        # Get X from the master problem
-        master_vars = self.master_problem.get_X()
-        
-        master_only_var_idx = ~master_vars['variable'].str.contains('B\(', regex=True)
-        if master_only_var_idx.sum() == 0:
-            master_only_vars = None
-        else:
-            master_only_vars = master_vars[master_only_var_idx]
-            master_only_vars = master_only_vars.set_index('variable')
-        return master_vars, master_only_vars, master_only_var_idx
+        self.phase = 1
+        self.dw_iter = 0
+        self.rmp_gap = np.inf
+        self.dual_bound = -np.inf
+        self.incre_improve = np.inf
+        self.solve_as_binary = False
 
-    
-    def _get_betas(self, master_vars:pd.DataFrame, master_only_var_idx: pd.Series) -> pd.DataFrame:
-        ''' Return the betas from the master problem.'''
-        betas = master_vars[~master_only_var_idx].copy()
-        # Label each row of beta with its subproblem_id and iteration_id
-        p = r'B\((?P<j>\d+),(?P<i>\d+)\)'
-        betas[['j', 'i']] = betas['variable'].str.extract(p)
-        betas = betas.astype({'j':int, 'i':int})
-        return betas
+        if self.config.verbose:
+            print("\n==== DW ITER 0 (Initial Subproblem Proposals) ====")
 
-
-    def get_solution(
-            self, record: DWRecord,
-            ) -> tuple[float, pd.DataFrame]:
-        ''' Return the final solution and its objective value.'''
-        master_vars, master_only_vars, master_only_var_idx = self._get_master_vars()
-        betas = self._get_betas(master_vars, master_only_var_idx)
-    
-        # For each beta, extract the corresponding solution X from the record
-        betas['X'] = betas.apply(
-            lambda row: record.get_proposal(row['i'], row['j']).X,
-            axis = 1
+        init_solutions = self.subproblems.solve_initial()
+        for subp, sol in zip(
+            self.subproblems.items, init_solutions, strict=True
+        ):
+            if sol.status == SolveStatus.INFEASIBLE:
+                raise ValueError(
+                    f"Subproblem {subp.block_id} is infeasible; original "
+                    "problem is infeasible."
+                )
+            proposal = Proposal.from_solution(
+                sol, dw_iter=0, block_id=subp.block_id
             )
-        
-        # Weight each solution by its beta and then do group sum
-        betas['weighted_X'] = betas['X'].multiply(betas['value'])
-        temp_x = betas.groupby('j').agg({'weighted_X': 'sum'}).values.flatten()
-    
-        final_solution = []
-        for _, x in enumerate(temp_x):
-            final_solution.extend(x)
-        
-        master_size = len(final_solution)
-        final_solution = pd.DataFrame(
-            final_solution, 
-            index = record.varnames[:master_size])
-        
-        final_solution.index = final_solution.index.rename('name')
-        final_solution.columns = ['value']
-        final_solution = pd.concat([final_solution, master_only_vars], axis=0)
+            obj_coeff, q_master = subp.project_to_master(proposal.x)
+            self.record.add_proposal(proposal, obj_coeff, q_master, force=True)
 
-        objval = self.master_problem.objval
-        return objval, final_solution
-    
+        return self
 
-    def reoptimize_with_binary_weights(self) -> None:
-        ''' After we have generated extreme points/rays, 
-         we might reoptimize the weights as binary variables.
-         If the subproblems produce integer solutions, then
-         the master problem will produce an integer solution.
-         Of course, the solution is likely suboptimal.
-        '''
-        self.solve_as_binary = True
-        self.master_problem.convert_betas_to_binary()
-        _ = self.master_problem.solve()
+    def _require_fitted(self) -> tuple[MasterProblem, Subproblems, DWRecord]:
+        if (
+            self.master_problem is None
+            or self.subproblems is None
+            or self.record is None
+        ):
+            raise RuntimeError("Call fit(dw_problem) before solve().")
+        return self.master_problem, self.subproblems, self.record
 
-    
-    def reoptimize_with_rounded_weights(self) -> None:
-        ''' Round the largest betas from each subproblem to one.
-        This can quickly produce an integer solution.
-        '''
-        # Find the largest beta from each subproblem
-        # and round it to one
-        master_vars, _, master_only_var_idx = self._get_master_vars()
-        betas = self._get_betas(master_vars, master_only_var_idx)
-        max_beta_idx = betas.groupby('j')['value'].idxmax()
-        # Set all the variables to one
-        max_beta_names = betas.loc[max_beta_idx.values, 'variable'].to_list()
-        self.master_problem.set_betas_to_one(max_beta_names)
-        _ = self.master_problem.solve()
-    
-    
-    def get_runtimes_dict(self) -> dict[int|str: list[float]]:
-        runtimes = self.subproblems.runtimes
-        runtimes['master'] = self.master_problem.runtimes
-        return runtimes
-    
-    def get_total_runtime(self) -> float:
-        total_runtime = 0
-        for runtimes in self.subproblems.runtimes.values():
-            total_runtime += sum(runtimes)
-        total_runtime += sum(self.master_problem.runtimes)
-        return total_runtime
-    
+    def _stage_pricing_solutions(
+        self,
+        dw_iter: int,
+        phase: int,
+        solutions: list[Solution],
+        lambdas_exact: np.ndarray,
+        alphas_exact: np.ndarray,
+    ) -> tuple[int, float | None]:
+        """Evaluates pricing solutions against exact RMP duals and stages cols.
 
-    def get_itercounts_dict(self) -> dict[int|str: list[float]]:
-        itercounts = self.subproblems.itercounts
-        itercounts['master'] = self.master_problem.itercounts
-        return itercounts
-    
-    
-    def get_stats(self, mode) -> tuple[float|int, float|int]:
-        ''' Return the total runtime/itercounts for (master, subproblem)
-        '''
-        stats: list | dict[int, list] = None
-        if mode == 'runtime':
-            stats = self.get_runtimes_dict()
-        elif mode == 'itercount':
-            stats = self.get_itercounts_dict()
-        
-        master_stats = None
-        subproblem_stats = 0
-        for k, v in stats.items():
-            if k == 'master':
-                master_stats = sum(v)
+        Args:
+            dw_iter: Current Dantzig-Wolfe iteration.
+            phase: Current DW phase (1 = Farkas, 2 = reduced cost).
+            solutions: Subproblem solutions aligned with ``subproblems.items``.
+            lambdas_exact: Exact RMP master-constraint duals (or Farkas duals).
+            alphas_exact: Exact RMP convexity duals (or Farkas duals).
+
+        Returns:
+            Tuple ``(num_added, total_exact_rc)``. ``total_exact_rc`` is the
+            sum of exact reduced costs across all blocks when in Phase II and
+            all subproblems are bounded; otherwise ``None``.
+        """
+        _, subproblems, record = self._require_fitted()
+        rc_tol = self.config.rc_tol
+        num_added = 0
+        total_rc = 0.0
+        all_bounded = True
+
+        for subp, sol in zip(subproblems.items, solutions, strict=True):
+            if sol.status == SolveStatus.INFEASIBLE:
+                raise ValueError(
+                    f"Subproblem {subp.block_id} is infeasible; original "
+                    "problem is infeasible."
+                )
+            if sol.x is None:
+                all_bounded = False
+                continue
+
+            obj_coeff, q_master = subp.project_to_master(sol.x)
+
+            if phase == 1:
+                # Farkas condition: f_master^T q + f_conv * (1 if pt) < 0.
+                farkas_rc = float(lambdas_exact @ q_master)
+                if not sol.is_ray:
+                    farkas_rc += float(alphas_exact[subp.block_id])
+                if farkas_rc < -rc_tol:
+                    prop = Proposal.from_solution(sol, dw_iter, subp.block_id)
+                    if record.add_proposal(prop, obj_coeff, q_master):
+                        num_added += 1
             else:
-                subproblem_stats += sum(v)
-        return master_stats, subproblem_stats
-    
-    
-    def get_objvals(self) -> list:
-        return self.primal_values
+                if sol.is_ray:
+                    all_bounded = False
+                    ray_rc = obj_coeff - float(lambdas_exact @ q_master)
+                    if ray_rc < -rc_tol:
+                        prop = Proposal.from_solution(
+                            sol, dw_iter, subp.block_id
+                        )
+                        if record.add_proposal(prop, obj_coeff, q_master):
+                            num_added += 1
+                else:
+                    rc = (
+                        obj_coeff
+                        - float(lambdas_exact @ q_master)
+                        - float(alphas_exact[subp.block_id])
+                    )
+                    total_rc += rc
+                    if rc < -rc_tol:
+                        prop = Proposal.from_solution(
+                            sol, dw_iter, subp.block_id
+                        )
+                        if record.add_proposal(prop, obj_coeff, q_master):
+                            num_added += 1
+
+        return num_added, (total_rc if (phase == 2 and all_bounded) else None)
+
+    def solve(self) -> DWResult:
+        """Executes the Dantzig-Wolfe column generation loop.
+
+        Returns:
+            ``DWResult`` containing the final status, objective, bounds,
+            primal solution, and timing statistics.
+
+        Raises:
+            ValueError: If the problem is proven infeasible or never enters
+                Phase II within ``config.max_iter`` iterations.
+        """
+        master, subproblems, record = self._require_fitted()
+        cfg = self.config
+
+        prev_objval: float | None = None
+        best_dual_bound = -np.inf
+        incumbent_lambdas: np.ndarray | None = None
+        rmp_gap = np.inf
+        incre_improve = np.inf
+        final_status = SolveStatus.OPTIMAL
+
+        for dw_iter in range(1, cfg.max_iter + 1):
+            self.dw_iter = dw_iter
+            if cfg.verbose:
+                print(f"\n==== DW ITER {dw_iter} (Phase {self.phase}) ====")
+
+            master.add_columns(record.pending_pqs)
+            master_sol = master.solve()
+            self.phase = master.phase
+
+            if master_sol.status == SolveStatus.TIME_LIMIT:
+                final_status = SolveStatus.TIME_LIMIT
+                break
+
+            lambdas, alphas = master.get_duals()
+
+            if self.phase == 1:
+                if dw_iter == cfg.max_iter:
+                    break
+                solutions = subproblems.update_and_solve(1, lambdas)
+                added, _ = self._stage_pricing_solutions(
+                    dw_iter, 1, solutions, lambdas, alphas
+                )
+                if added == 0:
+                    raise ValueError(
+                        "Master problem is infeasible and no Farkas-improving "
+                        "proposal exists; the original problem is infeasible."
+                    )
+                continue
+
+            # Phase II: master is optimal.
+            assert master.objval is not None
+            raw_objval = master.objval
+            total_objval = raw_objval + self._obj_offset
+            record.add_primal_objval(total_objval)
+
+            if prev_objval is not None:
+                denom = max(abs(total_objval), 1e-10)
+                incre_improve = abs(total_objval - prev_objval) / denom * 100.0
+                if cfg.improve_tol >= 0.0 and incre_improve <= cfg.improve_tol:
+                    if cfg.verbose:
+                        print(
+                            "Terminate DW: Incremental improvement "
+                            f"{incre_improve:.4f}% <= {cfg.improve_tol}%"
+                        )
+                    break
+            prev_objval = total_objval
+
+            if dw_iter == cfg.max_iter:
+                if cfg.verbose:
+                    print(f"Terminate DW: Reached max_iter={cfg.max_iter}.")
+                break
+
+            # Optional Wentges dual stabilization with misprice fallback.
+            used_exact_duals = True
+            if cfg.stabilization_alpha > 0.0 and incumbent_lambdas is not None:
+                pricing_lambdas = (
+                    cfg.stabilization_alpha * incumbent_lambdas
+                    + (1.0 - cfg.stabilization_alpha) * lambdas
+                )
+                used_exact_duals = False
+            else:
+                pricing_lambdas = lambdas
+
+            solutions = subproblems.update_and_solve(2, pricing_lambdas)
+            added, total_rc = self._stage_pricing_solutions(
+                dw_iter, 2, solutions, lambdas, alphas
+            )
+
+            # Misprice fallback: if stabilized pricing yielded no entering
+            # columns, re-price with exact RMP duals to certify optimality.
+            if not used_exact_duals and added == 0:
+                solutions = subproblems.update_and_solve(2, lambdas)
+                added, total_rc = self._stage_pricing_solutions(
+                    dw_iter, 2, solutions, lambdas, alphas
+                )
+                used_exact_duals = True
+
+            incumbent_lambdas = (
+                pricing_lambdas.copy()
+                if not used_exact_duals
+                else lambdas.copy()
+            )
+
+            if used_exact_duals and total_rc is not None:
+                iter_dual_bound = total_objval + total_rc
+                best_dual_bound = max(best_dual_bound, iter_dual_bound)
+                record.add_dual_bound(best_dual_bound)
+
+                gap_denom = max(abs(total_objval), abs(best_dual_bound), 1e-10)
+                rmp_gap = (
+                    max(0.0, total_objval - best_dual_bound) / gap_denom * 100.0
+                )
+
+                if cfg.verbose:
+                    print(
+                        f"DW Solve: RMP={total_objval:.6f}, "
+                        f"DualLB={best_dual_bound:.6f}, "
+                        f"RMPGap={rmp_gap:.4f}%"
+                    )
+
+                if rmp_gap <= cfg.rmp_gap_tol:
+                    if cfg.verbose:
+                        print(
+                            f"Terminate DW: RMPGap {rmp_gap:.4f}% <= "
+                            f"{cfg.rmp_gap_tol}%"
+                        )
+                    break
+
+            if added == 0:
+                if cfg.verbose:
+                    print("Terminate DW: No column with negative reduced cost.")
+                break
+
+        if self.phase != 2:
+            raise ValueError(
+                f"Dantzig-Wolfe did not reach Phase II within "
+                f"{cfg.max_iter} iterations."
+            )
+
+        self.dual_bound = best_dual_bound
+        self.rmp_gap = rmp_gap
+        self.incre_improve = incre_improve
+
+        if cfg.recover_integer:
+            self.reoptimize_with_binary_weights()
+
+        x_vec = self._reconstruct_primal()
+        assert master.objval is not None
+        final_objval = master.objval + self._obj_offset
+        master_time, subp_time = self.get_stats(mode="runtime")
+
+        return DWResult(
+            status=final_status,
+            objval=final_objval,
+            dual_bound=best_dual_bound,
+            rmp_gap=rmp_gap,
+            iterations=self.dw_iter,
+            x=x_vec,
+            var_names=self._var_names,
+            primal_objvals=list(record.primal_objvals),
+            dual_bounds=list(record.dual_bounds),
+            master_runtime=float(master_time),
+            subproblem_runtime=float(subp_time),
+        )
+
+    def _reconstruct_primal(self) -> np.ndarray:
+        """Reconstructs the original-space primal vector directly."""
+        master, _, record = self._require_fitted()
+        primal = master.get_primal()
+
+        total_block_vars = (
+            self._block_var_offsets[-1][1] if self._block_var_offsets else 0
+        )
+        x_full = np.zeros(total_block_vars + master.num_mov, dtype=np.float64)
+
+        for bc in master.beta_columns:
+            weight = float(primal[bc.col_idx])
+            if weight == 0.0:
+                continue
+            start, end = self._block_var_offsets[bc.block_id]
+            prop = record.get_proposal(bc.block_id, bc.dw_iter)
+            x_full[start:end] += weight * prop.x
+
+        if master.num_mov > 0:
+            x_full[total_block_vars:] = primal[: master.num_mov]
+
+        return x_full
+
+    def get_solution(self) -> tuple[float, pd.DataFrame]:
+        """Returns ``(objval, solution_df)`` for the current master solution."""
+        master, _, _ = self._require_fitted()
+        if master.objval is None:
+            raise RuntimeError("No optimal master solution is available.")
+        x_vec = self._reconstruct_primal()
+        df = pd.DataFrame({"value": x_vec}, index=pd.Index(self._var_names))
+        df.index.name = "name"
+        return master.objval + self._obj_offset, df
+
+    def reoptimize_with_binary_weights(self) -> float | None:
+        """Reoptimizes the RMP with binary proposal weights to recover MIP sol.
+
+        Returns:
+            Updated objective value (including ``obj_offset``), or ``None`` if
+            infeasible/time-limited.
+        """
+        master, _, _ = self._require_fitted()
+        self.solve_as_binary = True
+        master.convert_betas_to_binary()
+        sol = master.solve()
+        if sol.objval is None:
+            return None
+        return sol.objval + self._obj_offset
+
+    def reoptimize_with_rounded_weights(
+        self, threshold: float = 0.5
+    ) -> float | None:
+        """Fixes the largest beta > threshold per block to 1 and reoptimizes.
+
+        Args:
+            threshold: Minimum fractional weight to round up to 1.0.
+
+        Returns:
+            Updated objective value (including ``obj_offset``), or ``None`` if
+            infeasible/time-limited.
+        """
+        master, _, _ = self._require_fitted()
+        self.solve_as_binary = True
+        master.fix_rounded_betas(threshold=threshold)
+        sol = master.solve()
+        if sol.objval is None:
+            return None
+        return sol.objval + self._obj_offset
+
+    def get_runtimes_dict(self) -> dict[int | str, list[float]]:
+        """Returns per-iteration runtimes keyed by block ID or 'master'."""
+        master, subproblems, _ = self._require_fitted()
+        runtimes: dict[int | str, list[float]] = {
+            k: list(v) for k, v in subproblems.runtimes.items()
+        }
+        runtimes["master"] = list(master.runtimes)
+        return runtimes
+
+    def get_itercounts_dict(self) -> dict[int | str, list[int]]:
+        """Returns per-iteration simplex counts keyed by block ID / 'master'."""
+        master, subproblems, _ = self._require_fitted()
+        counts: dict[int | str, list[int]] = {
+            k: list(v) for k, v in subproblems.itercounts.items()
+        }
+        counts["master"] = list(master.itercounts)
+        return counts
+
+    def get_stats(
+        self, mode: Literal["runtime", "itercount"] = "runtime"
+    ) -> tuple[float, float]:
+        """Returns cumulative ``(master_total, subproblem_total)`` stats.
+
+        Args:
+            mode: Either ``"runtime"`` (seconds) or ``"itercount"``.
+
+        Returns:
+            Tuple ``(master_total, subproblem_total)``.
+        """
+        if mode == "runtime":
+            stats = self.get_runtimes_dict()
+        elif mode == "itercount":
+            stats = self.get_itercounts_dict()
+        else:
+            raise ValueError(
+                f"Unsupported mode {mode!r}. Expected 'runtime' or 'itercount'."
+            )
+
+        master_total = float(sum(stats["master"]))
+        subp_total = float(
+            sum(sum(v) for k, v in stats.items() if k != "master")
+        )
+        return master_total, subp_total
+
+    def get_objvals(self) -> list[float]:
+        """Returns the Phase II primal RMP objective trajectory."""
+        _, _, record = self._require_fitted()
+        return list(record.primal_objvals)
+
+    def close(self) -> None:
+        """Releases master and subproblem solver resources."""
+        if self.master_problem is not None:
+            self.master_problem.close()
+            self.master_problem = None
+        if self.subproblems is not None:
+            self.subproblems.close()
+            self.subproblems = None
+
+    def __enter__(self) -> DantzigWolfe:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()

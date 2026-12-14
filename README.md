@@ -1,21 +1,61 @@
-# Decomposition Methods for Large-Scale Optimization (Python Package)
+# Decomposition Methods for Large-Scale Optimization (`pypolp`)
 
-This Python package provides implementations of decomposition methods for solving large-scale optimization problems. It is being developed as part of my PhD research. 
+This Python package provides clean, fast implementations of decomposition methods for large-scale block-diagonal linear and mixed-integer programs, designed for computational researchers comparing algorithms.
 
-Currently this package implements Dantzig-Wolfe Decomposition to solve an optimization problem with the block-diagonal structure. The optimization can be input as (1) MPS and DEC files or (2) Pandas dataframes that specific the A matrix, b bector, c_vector, inequalities, row & column orders (to permute A,b,c to mark which is the master problem and the subproblems).
+## Key Features
 
-## Current Implementation
+- **Dantzig-Wolfe Decomposition (DWD):**
+  - Sparse internal representation (`scipy.sparse` CSC/CSR) with no monolithic dense matrix retained after decomposition.
+  - **HiGHS** (`highspy`) supported out-of-the-box with zero commercial license required, plus optional **Gurobi** (`gurobipy`) backend.
+  - Pure Python API configuration via immutable `DWConfig` / `SolverConfig` dataclasses (safe for concurrent experiments with different parameters).
+  - Optional **Wentges dual stabilization** (`stabilization_alpha`) with misprice fallback and valid Lagrangian dual bounds.
+  - Optional **threaded parallel subproblem solves** (`parallel_subproblems=True`).
+  - Fast `O(nnz)` MPS + GCG DEC parsing (`parse_mps_dec`) using HiGHS or Gurobi.
 
-- **Dantzig-Wolfe Decomposition (DWD):** A classic decomposition method that breaks down a large problem into smaller, more manageable subproblems. 
-   - A parallelized version of DWD is available in the `cs-project-omp` branch.
+## Installation (with `uv`)
 
-## Planned Implementations
-
-- **Lagrangian Relaxation (LR):** A relaxation technique that forms a dual problem to provide a lower bound on the optimal value of the original problem.
-- **Alternating Direction Method of Multipliers (ADMM):** A versatile algorithm that blends the decomposability of dual ascent with the superior convergence properties of the method of multipliers.
-
-## Installation
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/<your-repo-name>.git
-cd <your-repo-name>
-pip install -e .
+git clone https://github.com/<your-username>/pyslp.git
+cd pyslp
+uv sync
+```
+
+Optional extras:
+
+```bash
+uv sync --extra gurobi  # Optional Gurobi backend
+uv sync --extra viz     # Optional matplotlib / mplcursors plotting tools
+```
+
+## Quick Start
+
+```python
+from pypolp import DWConfig, DantzigWolfe, SolverConfig
+from pypolp.problems.dantzig_wolfe import problem_01
+
+lp, dw_problem = problem_01()
+
+config = DWConfig(
+    max_iter=200,
+    rmp_gap_tol=1e-4,
+    stabilization_alpha=0.2,
+    parallel_subproblems=True,
+    master=SolverConfig(backend="highs", warmstart=True),
+    subproblem=SolverConfig(backend="highs", warmstart=False),
+)
+
+with DantzigWolfe(config) as dw:
+    dw.fit(dw_problem)
+    result = dw.solve()
+
+print(f"Objective: {result.objval:.6f} (gap: {result.rmp_gap:.4f}%)")
+print(result.to_dataframe())
+```
+
+## Development & Tests
+
+```bash
+uv run pytest
+uv run ruff check
+uv run ruff format --check
+```
