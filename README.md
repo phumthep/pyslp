@@ -13,8 +13,8 @@ Splitting and decomposition methods for large-scale optimization in Python, desi
   - Fast `O(nnz)` MPS + GCG DEC parsing (`parse_mps_dec`) using HiGHS or Gurobi.
 
 - **Lagrangian Relaxation (LR):**
-  - Dualizes master coupling constraints (`<=`, `>=`, `=`) with automatic sign projection and unbounded-ray repair (for both subproblems and master-only variables).
-  - Supports **Polyak**, **diminishing**, and **normalized** step-size rules, optional **Camerini-Fratta-Maffioli (CFM) deflected subgradients**, ergodic primal averaging, and threaded parallel subproblem solves.
+  - Dualizes only coupling master constraints (`<=`, `>=`, `=`), automatically keeping pure master-only constraints inside a dedicated MOV subproblem LP to shrink dual dimensionality and preserve network feasibility.
+  - Supports **Polyak**, **diminishing**, **normalized**, and **Adam** step-size rules, optional **Camerini-Fratta-Maffioli (CFM) deflected subgradients**, exact implied dual box bounds, ergodic primal averaging, and threaded parallel subproblem solves.
   - Shares the exact same sparse `DWProblem` and `SolverBackend` abstractions as Dantzig-Wolfe for direct apples-to-apples algorithm comparison.
 
 ## Installation (with `uv`)
@@ -87,12 +87,30 @@ Every Dantzig-Wolfe run converged to **`0.00000%` relative objective error** and
 | | DW stabilized (`alpha=0.3`, 4 threads) | 79 | `39,537,901.4455` | `121.049 s` | `117.355 s` / `5.772 s` (sum) |
 | | DW stabilized (`alpha=0.5`, 4 threads) | 73 | `39,537,901.4455` | **`102.300 s`** | `98.980 s` / `4.985 s` (sum) |
 
+### Lagrangian Relaxation Benchmark (LP Relaxation)
+
+Automatic pure-MOV separation reduces the dualized coupling dimension by **63.5%** on Cambodia (`1,248 → 456`), **95.5%** on Laos (`3,168 → 144`), and **71.0%** on Thailand (`12,600 → 3,648`), keeping all pure-network constraints primal-feasible inside the MOV subproblem LP.
+
+| Instance | Dual Dim (Pure-MOV Rows) | Method | Iters | Best Dual LB | Gap to Monolithic Opt | Wall Time (ms / iter) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| **Cambodia** (`925,690.51`) | 456 (792) | LR Polyak(`0.5`)+CFM (UB) | 261 | `0.00` | `100.00%` | `0.849 s` (`3.3 ms`) |
+| | | LR Adam(`0.5`, seq) | 500 | `57,383.24` | `93.80%` | `1.895 s` (`3.8 ms`) |
+| | | LR Adam(`0.5`, 4 threads) | 500 | `57,383.24` | `93.80%` | `1.858 s` (`3.7 ms`) |
+| **Laos** (`408,467.68`) | 144 (3,024) | LR Polyak(`0.5`)+CFM (UB) | 300 | `303,495.84` | `25.70%` | `1.493 s` (`5.0 ms`) |
+| | | LR Adam(`5.0`, seq) | 500 | `399,430.16` | **`2.21%`** | `2.427 s` (`4.9 ms`) |
+| | | LR Adam(`5.0`, 4 threads) | 500 | `399,430.16` | **`2.21%`** | `2.341 s` (`4.7 ms`) |
+| **Thailand** (`39,537,901.45`) | 3,648 (8,952) | LR Polyak(`0.5`)+CFM (UB, 4t) | 200 | `2,793,393.94` | `92.93%` | `13.262 s` (`66.3 ms`) |
+| | | LR Adam(`1.0`, seq) | 300 | `1,742,798.47` | `95.59%` | `20.703 s` (`69.0 ms`) |
+| | | LR Adam(`1.0`, 4 threads) | 300 | `1,742,798.47` | `95.59%` | `19.779 s` (`65.9 ms`) |
+
 ### Key Observations
 
 - **~1,500× memory reduction on Thailand:** Sparse CSC parsing and immediate monolithic-matrix release keep Thailand's decomposed problem at `11.29 MB` in Python memory (vs. `17.11 GB` for a dense float64 constraint matrix), parsing and decomposing 151 blocks in `0.724 s`.
 - **Negligible Python overhead:** On Thailand (`73` DW iterations × `151` subproblems = `11,023` LP solves), `98%+` of wall-clock time is spent inside the HiGHS C++ solver (`98.98 s` master + `~1.3 s` parallel subproblems vs. `< 2 s` total Python orchestration).
-- **Dual stabilization & warm-starting:** Wentges smoothing (`stabilization_alpha` in `0.3–0.5`) cuts iteration counts by `32–60%`, and LP subproblem warm-starting reduces subproblem solve time by `3.7–4.6×`.
-- **Bottleneck insight for algorithm design:** On Thailand, the restricted master problem dominates runtime (`97%` of wall time) because `12,600` coupling rows and `22,632` master-only variables remain in the master, making stabilization and master column management the primary levers for speeding up decomposition on large power networks.
+- **Dual stabilization & warm-starting in DW:** Wentges smoothing (`stabilization_alpha` in `0.3–0.5`) cuts iteration counts by `32–60%`, and LP subproblem warm-starting reduces subproblem solve time by `3.7–4.6×`.
+- **DW vs. first-order LR trade-off:**
+  - **Iteration cost:** LR avoids the RMP LP solve and is **~21× faster per iteration** on Thailand (`65.9 ms/iter` vs. `~1,400 ms/iter` in DW).
+  - **Dual conditioning:** On **Laos** (`144` coupling rows, moderate line limits), `LR Adam` reaches **`2.21%` gap in `2.34 s`** with no upper bound. On **Cambodia** and **Thailand**, high-capacity zero-cost DC-OPF lines (up to `±11,223.9 MW` in Cambodia) create sharp diagonal ridges ($\mu_A = \mu_B$) in the non-smooth Lagrangian dual where first-order subgradient methods stall, whereas Dantzig-Wolfe's cutting-plane master resolves those coupled hyperplanes to `0.0000%` gap—highlighting why bundle/cutting-plane dual updates or ADMM are valuable complements to first-order LR on tightly coupled power networks.
 
 ## Development & Tests
 
