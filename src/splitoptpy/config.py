@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Literal
 
 SolverBackendName = Literal["highs", "gurobi"]
-LRStepRule = Literal["polyak", "diminishing", "normalized"]
+LRStepRule = Literal["polyak", "diminishing", "normalized", "adam"]
 
 _VALID_BACKENDS: frozenset[str] = frozenset({"highs", "gurobi"})
 _VALID_STEP_RULES: frozenset[str] = frozenset(
-    {"polyak", "diminishing", "normalized"}
+    {"polyak", "diminishing", "normalized", "adam"}
 )
 
 
@@ -134,8 +134,8 @@ class LRConfig:
 
     Attributes:
         max_iter: Maximum number of dual iterations (>= 1).
-        step_rule: Step-size schedule: ``"polyak"``, ``"diminishing"``, or
-            ``"normalized"``.
+        step_rule: Step-size schedule: ``"polyak"``, ``"diminishing"``,
+            ``"normalized"``, or ``"adam"`` (momentum + RMS preconditioning).
         step_scale: Initial Polyak scaling parameter ``alpha_0`` (typically in
             ``(0, 2]``) or numerator ``a`` for diminishing/normalized rules
             (> 0).

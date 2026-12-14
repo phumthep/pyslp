@@ -158,7 +158,9 @@ def test_lr_mixed_constraint_senses_projection_and_duality() -> None:
     assert res.dual_bound == pytest.approx(true_obj, abs=5e-2)
 
 
-@pytest.mark.parametrize("step_rule", ["polyak", "diminishing", "normalized"])
+@pytest.mark.parametrize(
+    "step_rule", ["polyak", "diminishing", "normalized", "adam"]
+)
 @pytest.mark.parametrize("deflection", [False, True])
 def test_lr_step_rules_and_deflection(
     step_rule: str,
@@ -302,3 +304,42 @@ def test_lr_infeasible_subproblem_raises() -> None:
         lr.fit(dw_problem)
         with pytest.raises(ValueError, match="infeasible"):
             lr.solve()
+
+
+def test_lr_keeps_pure_mov_constraints_in_mov_subproblem() -> None:
+    # Master row 0 couples block 0 (x0) and MOV (y0, y1): x0 + y0 <= 6.
+    # Master row 1 involves ONLY MOVs: y0 + y1 <= 4 (must stay in MOV LP).
+    # Block 0: 0 <= x0 <= 5.
+    lp = LinearProgram.from_arrays(
+        c=[-2.0, -3.0, -1.0],
+        A=np.array(
+            [
+                [1.0, 1.0, 0.0],  # coupling master row
+                [0.0, 1.0, 1.0],  # pure-MOV master row
+                [1.0, 0.0, 0.0],  # block 0 row
+            ]
+        ),
+        rhs=[6.0, 4.0, 5.0],
+        senses=["L", "L", "L"],
+        ub=[5.0, 10.0, 10.0],
+        var_names=["x0", "y0", "y1"],
+        constr_names=["m_couple", "m_pure_mov", "b0"],
+    )
+    dw_problem = DWProblem.from_linear_program(lp, np.array([0, 0, 1]))
+    true_obj = _solve_monolithic(lp)
+
+    cfg = LRConfig(
+        max_iter=150,
+        step_rule="polyak",
+        step_scale=1.5,
+        upper_bound=true_obj,
+    )
+    with LagrangianRelaxation(cfg) as lr:
+        lr.fit(dw_problem)
+        assert len(lr._coupling_rows) == 1
+        assert len(lr._pure_mov_rows) == 1
+        res = lr.solve()
+
+    assert res.dual_bound <= true_obj + 1e-5
+    assert res.dual_bound == pytest.approx(true_obj, abs=1e-2)
+    assert res.multipliers[1] == 0.0
