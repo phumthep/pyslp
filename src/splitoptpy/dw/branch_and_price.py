@@ -500,9 +500,17 @@ class BranchAndPrice:
                 # already-built RMP before closing it.
                 if (
                     run_heuristic
+                    and remaining_time > 0.5
                     and dw_res.status == SolveStatus.OPTIMAL
                     and self._find_fractional_candidates(dw_res.x)
                 ):
+                    if dw.master_problem is not None:
+                        heur_tl = min(10.0, max(1.0, remaining_time * 0.25))
+                        dw.master_problem.solver.config = (
+                            dw.master_problem.solver.config.replace(
+                                timelimit=heur_tl
+                            )
+                        )
                     bin_obj = dw.reoptimize_with_binary_weights()
                     if bin_obj is not None and np.isfinite(bin_obj):
                         x_bin = dw._reconstruct_primal()

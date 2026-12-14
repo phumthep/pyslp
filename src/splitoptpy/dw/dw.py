@@ -815,12 +815,18 @@ class DantzigWolfe:
         self.incre_improve = incre_improve
         self.last_lambdas = bundle.center_pi.copy()
 
-        if cfg.recover_integer:
+        if cfg.recover_integer and final_status != SolveStatus.TIME_LIMIT:
             self.reoptimize_with_binary_weights()
 
-        x_vec = self._reconstruct_primal()
-        assert master.objval is not None
-        final_objval = master.objval + self._obj_offset
+        if master.objval is not None:
+            x_vec = self._reconstruct_primal()
+            final_objval = master.objval + self._obj_offset
+        elif prev_objval is not None:
+            x_vec = self._reconstruct_primal()
+            final_objval = prev_objval
+        else:
+            x_vec = np.zeros(len(self._var_names), dtype=np.float64)
+            final_objval = np.inf
         master_time, subp_time = self.get_stats(mode="runtime")
 
         return DWResult(
@@ -1072,12 +1078,18 @@ class DantzigWolfe:
         elif incumbent_lambdas is not None:
             self.last_lambdas = incumbent_lambdas.copy()
 
-        if cfg.recover_integer:
+        if cfg.recover_integer and final_status != SolveStatus.TIME_LIMIT:
             self.reoptimize_with_binary_weights()
 
-        x_vec = self._reconstruct_primal()
-        assert master.objval is not None
-        final_objval = master.objval + self._obj_offset
+        if master.objval is not None:
+            x_vec = self._reconstruct_primal()
+            final_objval = master.objval + self._obj_offset
+        elif prev_objval is not None:
+            x_vec = self._reconstruct_primal()
+            final_objval = prev_objval
+        else:
+            x_vec = np.zeros(len(self._var_names), dtype=np.float64)
+            final_objval = np.inf
         master_time, subp_time = self.get_stats(mode="runtime")
 
         return DWResult(

@@ -562,6 +562,16 @@ class HighsBackend(SolverBackend):
         if self._has_solved and not self.config.warmstart:
             self._highs.clearSolver()
 
+        # HiGHS LP checks time_limit against cumulative getRunTime() across
+        # repeated run() calls, whereas HiGHS MIP measures time_limit from 0
+        # for each MIP solve. Adjust accordingly so config.timelimit acts as
+        # a per-solve limit matching GurobiBackend.
+        if self.config.timelimit is not None:
+            tl = float(self.config.timelimit)
+            if not self._has_integers:
+                tl += float(self._highs.getRunTime())
+            self._highs.setOptionValue("time_limit", tl)
+
         t0 = time.perf_counter()
         self._highs.run()
         model_status = self._highs.getModelStatus()
