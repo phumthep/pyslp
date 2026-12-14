@@ -452,6 +452,15 @@ class HighsBackend(SolverBackend):
         self._highs.run()
         model_status = self._highs.getModelStatus()
 
+        # Recover from occasional warm-start basis glitches with a cold start.
+        if model_status in (
+            hp.HighsModelStatus.kUnknown,
+            hp.HighsModelStatus.kSolveError,
+        ):
+            self._highs.clearSolver()
+            self._highs.run()
+            model_status = self._highs.getModelStatus()
+
         # Resolve ambiguous presolve status or missing rays by re-running
         # simplex directly without presolve.
         if model_status == hp.HighsModelStatus.kUnboundedOrInfeasible:
