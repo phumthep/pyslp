@@ -1,100 +1,66 @@
-import os
+"""General utility functions for pypolp."""
 
-import gurobipy as gp
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-
-def get_pypolp_dir() -> str:
-    return os.path.dirname(
-        os.path.dirname(
-            os.path.dirname(
-                    os.path.realpath(__file__))))
+from pypolp.config import get_project_root
 
 
-def get_temp_dir() -> str:
-    return os.path.join(get_pypolp_dir(), 'temp',)
+def get_pypolp_dir() -> Path:
+    """Returns the root directory of the pypolp repository."""
+    return get_project_root()
+
+
+def get_temp_dir() -> Path:
+    """Returns the temporary directory path under the repository root."""
+    return get_project_root() / "temp"
+
+
+def generate_convex_names(n_subproblems: int) -> list[str]:
+    """Generates standard convexity constraint names for each subproblem block.
+
+    Args:
+      n_subproblems: Number of subproblem blocks.
+
+    Returns:
+      List of constraint names in the form ``convex_<block_id>``.
+    """
+    return [f"convex_{j}" for j in range(n_subproblems)]
 
 
 def get_non_binary_from_df(
-        df: pd.DataFrame,
-        target_varnames: list[str],
-        atol: float = 1e-5,
-        ) -> bool:
-    ''' Return true if all target variables are binary.
-    '''
-    # PowNet's variable naming convention is 'variable[node, time]'
-    target_variables = df.copy()
-    target_variables['variable'] = target_variables['name'].str.split('[', expand=True).iloc[:, 0]
-    target_variables = target_variables.loc[target_variables['variable'].isin(target_varnames), :]
-    
-    # To check whether values are binary,
-    # we need to first prevent numerical instability
-    target_variables.loc[
-        np.isclose(target_variables['value'], 0, atol=atol), 'value'
-                   ] = 0
-    target_variables.loc[
-        np.isclose(target_variables['value'], 1, atol=atol), 'value'
-                   ] = 1
-    
-    # Values that are not exactly 0 or 1 are non-binary values
-    non_bin_vars = target_variables[target_variables['value'] > 0]
-    non_bin_vars = non_bin_vars[non_bin_vars['value'] < 1]
+    df: pd.DataFrame,
+    target_varnames: Sequence[str],
+    atol: float = 1e-5,
+) -> pd.DataFrame:
+    """Finds target variables whose values are not within tolerance of 0 or 1.
 
-    return non_bin_vars
+    Args:
+      df: Solution DataFrame with ``name`` and ``value`` columns (or variable
+        names in the index and a ``value`` column).
+      target_varnames: Variable prefixes (before ``[``) expected to be binary.
+      atol: Absolute tolerance for snapping values near 0 or 1.
 
+    Returns:
+      Subset of rows from ``df`` whose values lie strictly between 0 and 1
+      after tolerance snapping.
+    """
+    target_set = set(target_varnames)
+    work = df.reset_index() if "name" not in df.columns else df.copy()
+    prefixes = work["name"].astype(str).str.split("[", n=1).str[0]
+    filtered = work.loc[prefixes.isin(target_set)].copy()
 
+    vals = filtered["value"].to_numpy(dtype=float, copy=True)
+    near_zero = np.isclose(vals, 0.0, atol=atol)
+    near_one = np.isclose(vals, 1.0, atol=atol)
+    vals[near_zero] = 0.0
+    vals[near_one] = 1.0
+    filtered["value"] = vals
 
-def get_non_binary_from_model(
-        model: gp.Model,
-        target_varnames: list[str],
-        atol: float = 1e-5,
-        ) -> pd.DataFrame:
-    ''' Check if target variables are binary. Return non-binary
-    variables otherwise.
-    '''
-    filtered_vars = {}
-    for v in model.getVars():
-        # Match with the variable types in target_varnames
-        # The full variable name is in the format 'variable[node, time]'
-        # or just 'variable[time]
-        if v.varname.split('[')[0] in target_varnames:
-            filtered_vars[v.varname] = v.X
-
-    target_variables = pd.DataFrame.from_dict(filtered_vars, orient='index')
-    target_variables = target_variables.reset_index()
-    target_variables.columns = ['name', 'value']
-    
-    # To check whether values are binary,
-    # we need to first prevent numerical instability
-    target_variables.loc[
-        np.isclose(target_variables['value'], 0, atol=atol), 'value'
-                   ] = 0
-    target_variables.loc[
-        np.isclose(target_variables['value'], 1, atol=atol), 'value'
-                   ] = 1
-    
-    # Values that are not exactly 0 or 1 are non-binary values
-    non_bin_vars = target_variables[target_variables['value'] > 0]
-    non_bin_vars = non_bin_vars[non_bin_vars['value'] < 1]
-    
-    return non_bin_vars
-    
-
-
-
-def generate_convex_names(n_subproblems: int):
-    ''' The name of convexity contrainsts are in the format convex_[block_id].
-    We recover the final solution using this regex pattern.
-    '''
-    return [f'convex_{j}' for j in range(n_subproblems)]
-
-
-def separate_master_vars(master_vars: pd.DataFrame) -> tuple[pd.DataFrame]:
-    ''' Return a dataframe with only master-only variables and a dataframe
-    with weighting variables, respectively.
-    '''
-    master_only_vars = master_vars[~master_vars['variable'].str.contains('B\(', regex=True)]
-    master_only_vars = master_only_vars.set_index('variable')
-    betas = master_vars[master_vars['variable'].str.contains('B\(', regex=True)].copy()
-    return master_only_vars, betas
+    non_binary_mask = (vals > 0.0) & (vals < 1.0)
+    return filtered.loc[non_binary_mask]

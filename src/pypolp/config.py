@@ -1,112 +1,124 @@
-import configparser
-import os
+"""Typed configuration dataclasses for solvers and Dantzig-Wolfe."""
 
-from pypolp.functions import get_pypolp_dir
+from __future__ import annotations
 
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Literal
 
-config_file = os.path.join(get_pypolp_dir(), 'user_config.ini')
-CONFIG = configparser.ConfigParser()
-CONFIG.read(config_file)
+SolverBackendName = Literal["highs", "gurobi"]
 
-
-def get_config() -> configparser.ConfigParser:
-    return CONFIG
+_VALID_BACKENDS: frozenset[str] = frozenset({"highs", "gurobi"})
 
 
-
-#---- Dantzig-Wolfe
-def get_dw_max_iter() -> int:
-    ''' The number of iterations impact the solution quality.
-    '''
-    return CONFIG.getint('DW', 'MAXITER')
+def get_project_root() -> Path:
+    """Returns the root directory of the repository/package."""
+    return Path(__file__).resolve().parents[2]
 
 
-def get_dw_improve() -> float:
-    ''' Terminate DW when incremental improvement in
-    the objective value of the master problem is below a threshold.
-    '''
-    return CONFIG.getfloat('DW', 'DWIMPROVE')
+@dataclass(frozen=True, slots=True)
+class SolverConfig:
+    """Configuration options for an LP/MILP solver backend.
+
+    Attributes:
+        backend: Solver backend name ("highs" or "gurobi").
+        warmstart: Whether to enable LP warm-starting between solves.
+        mipgap: Relative MIP optimality gap tolerance (>= 0).
+        timelimit: Optional wall-clock time limit in seconds (> 0).
+        verbose: Whether to display solver log output.
+        threads: Optional thread limit for the solver (>= 1).
+        record: Whether to record runtime and iteration statistics.
+    """
+
+    backend: SolverBackendName = "highs"
+    warmstart: bool = False
+    mipgap: float = 0.0
+    timelimit: float | None = None
+    verbose: bool = False
+    threads: int | None = None
+    record: bool = True
+
+    def __post_init__(self) -> None:
+        if self.backend not in _VALID_BACKENDS:
+            raise ValueError(
+                f"Unsupported solver backend {self.backend!r}. "
+                f"Expected one of {sorted(_VALID_BACKENDS)}."
+            )
+        if self.mipgap < 0.0:
+            raise ValueError(f"mipgap must be >= 0, got {self.mipgap}.")
+        if self.timelimit is not None and self.timelimit <= 0.0:
+            raise ValueError(f"timelimit must be > 0, got {self.timelimit}.")
+        if self.threads is not None and self.threads < 1:
+            raise ValueError(f"threads must be >= 1, got {self.threads}.")
+
+    def replace(self, **kwargs: object) -> SolverConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)
 
 
-def get_dw_rmpgap() -> float:
-    ''' Terminate DW when the gap between the current objval of the RMP
-    and the current lower bound is larger than a threshold.
-    '''
-    return CONFIG.getfloat('DW', 'DWRMPGAP')
+@dataclass(frozen=True, slots=True)
+class DWConfig:
+    """Configuration options for the Dantzig-Wolfe Decomposition algorithm.
 
+    Attributes:
+        max_iter: Maximum number of master-problem iterations (>= 1).
+        improve_tol: Termination threshold for incremental objective
+            improvement in percent. Values < 0 disable this criterion.
+        rmp_gap_tol: Termination threshold for the relative RMP-to-dual-bound
+            gap in percent (>= 0).
+        rc_tol: Minimum negative reduced-cost magnitude required to enter a
+            column in Phase II (>= 0).
+        recover_integer: Whether to reoptimize the master with binary weights
+            after Phase II terminates.
+        relax_subproblems: Whether to relax integrality constraints in
+            subproblems.
+        stabilization_alpha: Wentges dual smoothing factor in [0, 1). A value
+            of 0.0 disables dual stabilization.
+        parallel_subproblems: Whether to solve independent subproblems
+            concurrently using a thread pool.
+        max_workers: Optional worker thread cap when parallel_subproblems is
+            True.
+        verbose: Whether to print per-iteration Dantzig-Wolfe progress logs.
+        master: Solver configuration for the restricted master problem.
+        subproblem: Solver configuration for the pricing subproblems.
+    """
 
-def get_dw_recover_integer() -> bool:
-    ''' If we need to reoptimize the master problem with binary variables.
-    '''
-    return CONFIG.getboolean('DW', 'RECOVER_INTEGER')
+    max_iter: int = 200
+    improve_tol: float = -1.0
+    rmp_gap_tol: float = 1e-4
+    rc_tol: float = 1e-6
+    recover_integer: bool = False
+    relax_subproblems: bool = False
+    stabilization_alpha: float = 0.0
+    parallel_subproblems: bool = False
+    max_workers: int | None = None
+    verbose: bool = False
+    master: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=True, timelimit=600.0)
+    )
+    subproblem: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=False)
+    )
 
+    def __post_init__(self) -> None:
+        if self.max_iter < 1:
+            raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
+        if self.rmp_gap_tol < 0.0:
+            raise ValueError(
+                f"rmp_gap_tol must be >= 0, got {self.rmp_gap_tol}."
+            )
+        if self.rc_tol < 0.0:
+            raise ValueError(f"rc_tol must be >= 0, got {self.rc_tol}.")
+        if not (0.0 <= self.stabilization_alpha < 1.0):
+            raise ValueError(
+                "stabilization_alpha must be in [0.0, 1.0), "
+                f"got {self.stabilization_alpha}."
+            )
+        if self.max_workers is not None and self.max_workers < 1:
+            raise ValueError(
+                f"max_workers must be >= 1, got {self.max_workers}."
+            )
 
-def get_dw_verbose() -> bool:
-    ''' Print new extreme points/rays added at each iteration.
-    '''
-    return CONFIG.getboolean('DW', 'VERBOSE')
-
-
-
-#---- Master Problem
-def get_master_verbose() -> bool:
-    ''' Print Gurobi log for the master problem.
-    '''
-    return CONFIG.getboolean('DWMASTER', 'VERBOSE')
-
-
-def  get_master_timelimit() -> float:
-    ''' The time to solve the master problem depends on 
-    the number of proposals so far. 
-    '''
-    return CONFIG.getfloat('DWMASTER', 'TIMELIMIT')
-
-
-def get_master_mipgap() -> float:
-    ''' Specify mipgap of the master problem.
-    '''
-    return CONFIG.getfloat('DWMASTER', 'MIPGAP')
-
-
-
-#---- Subproblems
-def get_subp_warmstart() -> bool:
-    return CONFIG.getboolean('DWSUBPROBLEM', 'WARMSTART')
-
-def get_subp_verbose() -> bool:
-    ''' Print Gurobi log for subproblems.
-    '''
-    return CONFIG.getboolean('DWSUBPROBLEM', 'VERBOSE')
-
-
-def get_subp_mipgap() -> bool:
-    ''' Specify mipgap of all subproblems.
-    '''
-    return CONFIG.getfloat('DWSUBPROBLEM', 'MIPGAP')
-
-
-def get_subp_relax() -> bool:
-    ''' Specify whether to convert the subproblems to linear programs 
-    by relaxing the integer variables.
-    '''
-    return CONFIG.getboolean('DWSUBPROBLEM', 'RELAX')
-
-
-
-#---- Gurobi
-def get_gp_warmstart() -> bool:
-    return CONFIG.getboolean('GUROBI', 'WARMSTART')
-
-
-def get_gp_mipgap() -> float:
-    return CONFIG.getfloat('GUROBI', 'MIPGAP')
-
-
-def get_gp_verbose() -> bool:
-    return CONFIG.getboolean('GUROBI', 'VERBOSE')
-
-
-def get_gp_record() -> bool:
-    ''' If the GurobipyOptimizer should keep track of statistics.
-    '''
-    return CONFIG.getboolean('GUROBI', 'RECORD')
+    def replace(self, **kwargs: object) -> DWConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)
