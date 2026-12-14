@@ -21,6 +21,8 @@ src/splitoptpy/
 │   └── dw.py            # DantzigWolfe coordinator and DWResult
 ├── lr/
 │   └── lr.py            # LagrangianRelaxation subgradient ascent and LRResult
+├── admm/
+│   └── admm.py          # 2-Block Sharing ADMM and ADMMResult
 └── problems/
     ├── dantzig_wolfe.py # Textbook problems (problem_01, problem_02) & random generator
     ├── simple.py        # Small optimal / infeasible / unbounded test LPs

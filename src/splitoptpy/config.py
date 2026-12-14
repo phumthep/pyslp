@@ -218,3 +218,74 @@ class LRConfig:
     def replace(self, **kwargs: object) -> LRConfig:
         """Returns a copy of this configuration with selected fields updated."""
         return replace(self, **kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class ADMMConfig:
+    """Configuration options for 2-block Sharing ADMM decomposition.
+
+    Attributes:
+        max_iter: Maximum number of ADMM iterations (>= 1).
+        rho: Initial augmented Lagrangian penalty parameter (> 0).
+        adaptive_rho: Whether to adapt ``rho`` via Boyd et al. residual
+            balancing.
+        rho_mu: Primal/dual residual ratio threshold triggering ``rho``
+            adaptation (> 1).
+        rho_tau: Multiplicative factor for increasing/decreasing ``rho`` (> 1).
+        over_relaxation: Relaxation parameter ``alpha`` in ``(0, 2)``. Values
+            in ``[1.5, 1.8]`` often accelerate convergence; ``1.0`` disables
+            over-relaxation.
+        abs_tol: Absolute primal and dual residual stopping tolerance (> 0).
+        rel_tol: Relative primal and dual residual stopping tolerance (>= 0).
+        relax_subproblems: Whether to relax integer/binary variables to
+            continuous (required for HiGHS, which supports continuous QP only).
+        parallel_subproblems: Whether to solve independent block QPs
+            concurrently using a thread pool.
+        max_workers: Optional worker thread cap when parallel_subproblems is
+            True.
+        verbose: Whether to print per-iteration ADMM progress logs.
+        subproblem: Solver configuration for block and master-z QP subproblems.
+    """
+
+    max_iter: int = 500
+    rho: float = 1.0
+    adaptive_rho: bool = True
+    rho_mu: float = 10.0
+    rho_tau: float = 2.0
+    over_relaxation: float = 1.5
+    abs_tol: float = 1e-4
+    rel_tol: float = 1e-4
+    relax_subproblems: bool = True
+    parallel_subproblems: bool = False
+    max_workers: int | None = None
+    verbose: bool = False
+    subproblem: SolverConfig = field(
+        default_factory=lambda: SolverConfig(warmstart=True)
+    )
+
+    def __post_init__(self) -> None:
+        if self.max_iter < 1:
+            raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
+        if self.rho <= 0.0:
+            raise ValueError(f"rho must be > 0, got {self.rho}.")
+        if self.rho_mu <= 1.0:
+            raise ValueError(f"rho_mu must be > 1, got {self.rho_mu}.")
+        if self.rho_tau <= 1.0:
+            raise ValueError(f"rho_tau must be > 1, got {self.rho_tau}.")
+        if not (0.0 < self.over_relaxation < 2.0):
+            raise ValueError(
+                "over_relaxation must be in (0.0, 2.0), "
+                f"got {self.over_relaxation}."
+            )
+        if self.abs_tol <= 0.0:
+            raise ValueError(f"abs_tol must be > 0, got {self.abs_tol}.")
+        if self.rel_tol < 0.0:
+            raise ValueError(f"rel_tol must be >= 0, got {self.rel_tol}.")
+        if self.max_workers is not None and self.max_workers < 1:
+            raise ValueError(
+                f"max_workers must be >= 1, got {self.max_workers}."
+            )
+
+    def replace(self, **kwargs: object) -> ADMMConfig:
+        """Returns a copy of this configuration with selected fields updated."""
+        return replace(self, **kwargs)

@@ -1,6 +1,7 @@
 """SplitOptPy: Splitting and decomposition for large-scale optimization."""
 
-from splitoptpy.config import DWConfig, LRConfig, SolverConfig
+from splitoptpy.admm import ADMM, ADMMResult
+from splitoptpy.config import ADMMConfig, DWConfig, LRConfig, SolverConfig
 from splitoptpy.dw import DantzigWolfe, DWResult
 from splitoptpy.lr import LagrangianRelaxation, LRResult
 from splitoptpy.optim import (
@@ -22,6 +23,9 @@ from splitoptpy.problem_class import (
 )
 
 __all__ = [
+    "ADMM",
+    "ADMMConfig",
+    "ADMMResult",
     "BlockData",
     "DWConfig",
     "DWProblem",

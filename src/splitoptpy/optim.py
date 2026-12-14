@@ -205,6 +205,17 @@ class SolverBackend(ABC):
         """
 
     @abstractmethod
+    def set_hessian(self, hessian: sp.csc_matrix) -> None:
+        """Sets the symmetric positive semidefinite Hessian ``H`` of a QP.
+
+        Sets the quadratic objective term ``0.5 * x^T H x`` while preserving
+        linear objective coefficients.
+
+        Args:
+            hessian: Symmetric PSD sparse matrix of shape ``(n, n)``.
+        """
+
+    @abstractmethod
     def add_column(
         self,
         obj: float,
@@ -475,7 +486,10 @@ class HighsBackend(SolverBackend):
             info = self._highs.getInfo()
             x = np.asarray(sol.col_value, dtype=np.float64).copy()
             objval = float(info.objective_function_value) + self._obj_offset
-            iters = int(info.simplex_iteration_count)
+            iters = max(
+                int(info.simplex_iteration_count),
+                int(getattr(info, "qp_iteration_count", 0)),
+            )
 
             self.status = SolveStatus.OPTIMAL
             self.objval = objval
@@ -499,7 +513,10 @@ class HighsBackend(SolverBackend):
             elapsed = time.perf_counter() - t0
             self._has_solved = True
             info = self._highs.getInfo()
-            iters = int(info.simplex_iteration_count)
+            iters = max(
+                int(info.simplex_iteration_count),
+                int(getattr(info, "qp_iteration_count", 0)),
+            )
 
             self.status = SolveStatus.INFEASIBLE
             self.objval = None
@@ -528,7 +545,10 @@ class HighsBackend(SolverBackend):
             elapsed = time.perf_counter() - t0
             self._has_solved = True
             info = self._highs.getInfo()
-            iters = int(info.simplex_iteration_count)
+            iters = max(
+                int(info.simplex_iteration_count),
+                int(getattr(info, "qp_iteration_count", 0)),
+            )
 
             if not has_ray:
                 raise RuntimeError(
@@ -608,6 +628,27 @@ class HighsBackend(SolverBackend):
             status = self._highs.changeColsCost(n, self._col_indices, arr)
             if status == hp.HighsStatus.kError:
                 raise RuntimeError("HiGHS failed to update objective costs.")
+
+    def set_hessian(self, hessian: sp.csc_matrix) -> None:
+        """Sets the symmetric PSD quadratic Hessian ``0.5 * x^T H x``."""
+        n = self.num_vars
+        if hessian.shape != (n, n):
+            raise ValueError(
+                f"Hessian shape {hessian.shape} does not match ({n}, {n})."
+            )
+        tril = sp.tril(sp.csc_matrix(hessian, dtype=np.float64), format="csc")
+        tril.eliminate_zeros()
+        tril.sort_indices()
+
+        hess = hp.HighsHessian()
+        hess.dim_ = n
+        hess.format_ = hp.HessianFormat.kTriangular
+        hess.start_ = tril.indptr.astype(np.int32)
+        hess.index_ = tril.indices.astype(np.int32)
+        hess.value_ = tril.data
+        status = self._highs.passHessian(hess)
+        if status == hp.HighsStatus.kError:
+            raise RuntimeError("HiGHS failed to set quadratic Hessian.")
 
     def add_column(
         self,
@@ -987,6 +1028,25 @@ class GurobiBackend(SolverBackend):
             )
         if self._vars:
             self._model.setAttr("Obj", self._vars, arr)
+
+    def set_hessian(self, hessian: sp.csc_matrix) -> None:
+        """Sets the symmetric PSD quadratic Hessian ``0.5 * x^T H x``."""
+        gp = self._import_gurobipy()
+        n = self.num_vars
+        if hessian.shape != (n, n):
+            raise ValueError(
+                f"Hessian shape {hessian.shape} does not match ({n}, {n})."
+            )
+        if not self._vars:
+            return
+        lin_coeffs = np.asarray(
+            self._model.getAttr("Obj", self._vars), dtype=np.float64
+        )
+        mvar = gp.MVar.fromlist(self._vars)
+        q_mat = 0.5 * sp.csc_matrix(hessian, dtype=np.float64)
+        self._model.setMObjective(
+            q_mat, lin_coeffs, 0.0, mvar, mvar, mvar, gp.GRB.MINIMIZE
+        )
 
     def add_column(
         self,

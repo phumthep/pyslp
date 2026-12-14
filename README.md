@@ -17,6 +17,11 @@ Splitting and decomposition methods for large-scale optimization in Python, desi
   - Supports **Polyak**, **diminishing**, **normalized**, and **Adam** step-size rules, optional **Camerini-Fratta-Maffioli (CFM) deflected subgradients**, exact implied dual box bounds, ergodic primal averaging, and threaded parallel subproblem solves.
   - Shares the exact same sparse `DWProblem` and `SolverBackend` abstractions as Dantzig-Wolfe for direct apples-to-apples algorithm comparison.
 
+- **Alternating Direction Method of Multipliers (ADMM):**
+  - Implements provably convergent **2-block Sharing ADMM** with sparse per-block split variables (tracked only on each block's active coupling rows).
+  - Exact `O(nnz)` closed-form Euclidean $z$-projection when no master-only variables exist, or a diagonal-Hessian $(y, s)$ QP when master-only variables are present.
+  - Supports over-relaxation (`over_relaxation`), periodic Boyd et al. adaptive $\rho$ balancing, threaded parallel block QP solves, and HiGHS QP (`passHessian`) + Gurobi QP/MIQP backends.
+
 ## Installation (with `uv`)
 
 ```bash
@@ -118,9 +123,9 @@ On strongly correlated coupled 0-1 knapsack MILPs (`generate_coupled_knapsack_mi
 - **~1,500× memory reduction on Thailand:** Sparse CSC parsing and immediate monolithic-matrix release keep Thailand's decomposed problem at `11.29 MB` in Python memory (vs. `17.11 GB` for a dense float64 constraint matrix), parsing and decomposing 151 blocks in `0.724 s`.
 - **Negligible Python overhead:** On Thailand (`73` DW iterations × `151` subproblems = `11,023` LP solves), `98%+` of wall-clock time is spent inside the HiGHS C++ solver (`98.98 s` master + `~1.3 s` parallel subproblems vs. `< 2 s` total Python orchestration).
 - **Dual stabilization & warm-starting in DW:** Wentges smoothing (`stabilization_alpha` in `0.3–0.5`) cuts iteration counts by `32–60%`, and LP subproblem warm-starting reduces subproblem solve time by `3.7–4.6×`.
-- **DW vs. first-order LR trade-off:**
-  - **Iteration cost:** LR avoids the RMP LP solve and is **~21× faster per iteration** on Thailand (`65.9 ms/iter` vs. `~1,400 ms/iter` in DW).
-  - **Dual conditioning:** On **Laos** (`144` coupling rows, moderate line limits), `LR Adam` reaches **`2.21%` gap in `2.34 s`** with no upper bound. On **Cambodia** and **Thailand**, high-capacity zero-cost DC-OPF lines (up to `±11,223.9 MW` in Cambodia) create sharp diagonal ridges ($\mu_A = \mu_B$) in the non-smooth Lagrangian dual where first-order subgradient methods stall, whereas Dantzig-Wolfe's cutting-plane master resolves those coupled hyperplanes to `0.0000%` gap—highlighting why bundle/cutting-plane dual updates or ADMM are valuable complements to first-order LR on tightly coupled power networks.
+- **DW vs. LR vs. ADMM trade-off:**
+  - **Iteration cost:** LR avoids master solves and is **~21× faster per iteration** than DW on Thailand (`65.9 ms/iter` vs. `~1,400 ms/iter`).
+  - **Dual conditioning:** On **Laos** (`144` coupling rows, moderate line limits), `LR Adam` reaches **`2.21%` gap in `2.34 s`** with no upper bound. On **Cambodia**, high-capacity zero-cost DC-OPF lines (`±11,223.9 MW`) create sharp diagonal ridges ($\mu_A = \mu_B$) where first-order LR stalls (`93.8%` gap at 500 iters), whereas **2-block Sharing ADMM** (`rho=10`, 4 threads) overcomes the ridge and reaches **`0.317%` error** (`928,622.72` vs. `925,690.51`) in `60` iterations (`19.91 s`), and **Dantzig-Wolfe** hits `0.0000%` gap in `0.630 s`.
 
 ## Development & Tests
 
