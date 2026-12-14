@@ -1,286 +1,340 @@
+"""Memory-efficient MPS and DEC parsers for block-diagonal optimization."""
+
 from __future__ import annotations
-from collections import namedtuple
+
+import gc
+from pathlib import Path
 import re
 
-import gurobipy as gp
-import pandas as pd
+import highspy as hp
 import numpy as np
+import scipy.sparse as sp
 
-from pypolp.problem_class import DWProblem
+from pypolp.config import SolverBackendName
+from pypolp.problem_class import DWProblem, LinearProgram
 
-
-
-Index = namedtuple('Index', ['start', 'end'])
-
-
-
-######################################
-##### Functions for mps file
-######################################
-
-def parse_mps(path: str) -> tuple[pd.DataFrame]:
-    print('\nParsing the MPS file...')
-    model = gp.read(path)
-    
-    # Variable attributes
-    varnames = model.getAttr('varname')
-    lowerbounds = model.getAttr('lb')
-    upperbounds = model.getAttr('ub')
-    obj_coeffs = model.getAttr('obj')
-    vtypes = model.getAttr('vtype')
-    
-    # Constraint attributes
-    b = model.getAttr('rhs')
-    ineq = model.getAttr('sense')
-    constr_names = model.getAttr('ConstrName')
-    
-    # Create five dataframes to define an optimization problem
-    c_df = pd.DataFrame(obj_coeffs, index=varnames, columns=['value'])
-    A_df = pd.DataFrame(model.getA().toarray(), index=constr_names, columns=varnames)
-    b_df = pd.DataFrame(b, index=constr_names, columns=['value'])
-    inequalities = pd.DataFrame(ineq, index=constr_names, columns=['value'])
-    col_df = pd.DataFrame(
-        {'type':vtypes, 'lower':lowerbounds, 'upper':upperbounds},
-        index = varnames
-        )
-    return (
-        c_df, A_df, b_df, inequalities, col_df)
-    
+_BLOCK_HEADER_RE = re.compile(r"^BLOCK\s+(\d+)$")
 
 
-######################################
-##### Functions for dec file
-# Info: https://gcg.or.rwth-aachen.de/doc-3.5.0/own-dec-file.html
-######################################
+def _parse_mps_with_highs(path: Path) -> LinearProgram:
+    """Reads an MPS file into a sparse LinearProgram using HiGHS."""
+    highs = hp.Highs()
+    highs.setOptionValue("output_flag", False)
+    status = highs.readModel(str(path))
+    if status == hp.HighsStatus.kError:
+        highs.clearModel()
+        raise ValueError(f"HiGHS failed to read MPS file: {path}")
 
-def add_item(constr_dict, key, value) -> None:
-    ''' Add unique keys to a dictionary {blockid: [constr_name, constr_name]}.
-    '''
-    if key not in constr_dict:
-        constr_dict[key] = value
-    else:
-        raise ValueError(f'The block number of {key} is not unique.')
+    lp = highs.getLp()
+    n_rows = int(lp.num_row_)
+    n_cols = int(lp.num_col_)
 
+    c = np.asarray(lp.col_cost_, dtype=np.float64).copy()
+    obj_offset = float(lp.offset_)
+    if lp.sense_ == hp.ObjSense.kMaximize:
+        c = -c
+        obj_offset = -obj_offset
 
-def parse_section(line: str) -> int:
-    ''' Return the section ID if this line describes the block number or the master section.
-    '''
-    # The current section has 'BLOCK XX' as its header
-    if line == 'MASTERCONSS':
-        return 0
-    else:
-        section_pat = r'BLOCK\s(\d+)'
-        section_number = re.fullmatch(section_pat, line)
-        if section_number:
-            return int(section_number.group(1))
+    lb = np.asarray(lp.col_lower_, dtype=np.float64).copy()
+    ub = np.asarray(lp.col_upper_, dtype=np.float64).copy()
+    lb[lb <= -hp.kHighsInf] = -np.inf
+    ub[ub >= hp.kHighsInf] = np.inf
+
+    row_lower = np.asarray(lp.row_lower_, dtype=np.float64)
+    row_upper = np.asarray(lp.row_upper_, dtype=np.float64)
+
+    rhs = np.empty(n_rows, dtype=np.float64)
+    senses = np.empty(n_rows, dtype="<U1")
+    keep_rows: list[int] = []
+
+    for i in range(n_rows):
+        lo = row_lower[i]
+        hi = row_upper[i]
+        lo_inf = not np.isfinite(lo) or lo <= -hp.kHighsInf
+        hi_inf = not np.isfinite(hi) or hi >= hp.kHighsInf
+        if lo_inf and hi_inf:
+            # Free row (not a binding constraint); drop it.
+            continue
+        if not lo_inf and not hi_inf:
+            if np.isclose(lo, hi, rtol=0.0, atol=1e-12):
+                rhs[i] = lo
+                senses[i] = "E"
+            else:
+                highs.clearModel()
+                raise ValueError(
+                    f"Ranged constraint at row {i} ({lo} <= a^T x <= {hi}) "
+                    "is not supported."
+                )
+        elif hi_inf:
+            rhs[i] = lo
+            senses[i] = "G"
         else:
-            return None
-    
+            rhs[i] = hi
+            senses[i] = "L"
+        keep_rows.append(i)
 
-def get_row_order(lines: list[str, ...]) -> pd.DataFrame:
-    ''' Return a dataframe describing constr_name and block_id pairs.
-    The rows are sorted in an ascending order by their block_ids.
-    '''
-    # Label each line with its section, Block 1, 2, ... or master.
-    cur_section_number = None
-    constraint_dict = {}
-    for line in lines:
-        line = line.strip()
-        # If the current line is the section header, then update the section label.
-        # Otherwise, we will label the following lines under the current section.
-        new_section_number = parse_section(line)
-        if (new_section_number) or (new_section_number == 0):
-            cur_section_number = new_section_number
-            
-        # The beginning of a DEC file describes the problem and not the
-        # block memberships. While cur_section is still none,
-        # we do not register these lines as a constraint
-        elif cur_section_number is not None:
-            add_item(constraint_dict, line, cur_section_number)
-    
-    row_order = pd.DataFrame(constraint_dict, index=['block_id']).transpose()
-    row_order = row_order.sort_values(by='block_id', ascending=True)
-    return row_order
-    
+    amat = lp.a_matrix_
+    starts = np.asarray(amat.start_, dtype=np.int32).copy()
+    indices = np.asarray(amat.index_, dtype=np.int32).copy()
+    values = np.asarray(amat.value_, dtype=np.float64).copy()
 
-def get_col_order(A_df, row_order, col_df) -> pd.DataFrame:
-    ''' Return a dataframe describing var_name and block_id pairs.
-    The rows are sorted in an ascending order by their block_ids.
-    '''
-    df = A_df.join(row_order)
-    variables = list(col_df.index)
-    # If a variable is unassigned, then it is left with zero.
-    # Here, we use np.nan when assigning to the master problem
-    col_order = pd.DataFrame(0, index=variables, columns=['block_id'])
-    
-    # For each variable, find constraints (rows) in which it belongs
-    for variable in variables:
-        var_df = df.loc[:, [variable, 'block_id']]
-        
-        mask = np.where(
-            (var_df[variable] != 0) & (var_df['block_id'] != 0))
-        
-        # There is an edge case where a variable does not belong to any block
-        # Here, that variable is pushed to the last block 
-        # or a subproblem has no constraints
-        if len(mask[0]) > 0:
-            memberships = var_df.iloc[mask]['block_id'].unique()
-            # Check that this variable is not a linking variable
-            if len(memberships) > 1:
-                raise ValueError(f'{variable} is in multiple blocks.')
-            col_order.loc[variable] = memberships[0]
-        elif len(mask[0]) == 0:
-            col_order.loc[variable] = np.nan
-    
-    if (col_order.block_id == 0).any():
-        print('\nWarning: some variables are unlabeled in the dec file.\n')
-        
-    col_order = col_order.sort_values(by='block_id', ascending=True)
-    return col_order
+    if amat.format_ == hp.MatrixFormat.kRowwise:
+        a_mat = sp.csr_matrix(
+            (values, indices, starts), shape=(n_rows, n_cols), dtype=np.float64
+        ).tocsc()
+    else:
+        a_mat = sp.csc_matrix(
+            (values, indices, starts), shape=(n_rows, n_cols), dtype=np.float64
+        )
 
+    integrality = lp.integrality_
+    if len(integrality) == n_cols:
+        vtypes = np.empty(n_cols, dtype="<U1")
+        for j, vtype in enumerate(integrality):
+            if vtype == hp.HighsVarType.kContinuous:
+                vtypes[j] = "C"
+            elif lb[j] == 0.0 and ub[j] == 1.0:
+                vtypes[j] = "B"
+            else:
+                vtypes[j] = "I"
+    else:
+        vtypes = np.full(n_cols, "C", dtype="<U1")
 
-def get_orders(path_dec, A_df, col_df) -> tuple[pd.DataFrame, pd.DataFrame]:
-    ''' Return row order and column order of the A matrix.
-    This is an ascending order.
-    '''
-    print('\nParsing the DEC file...')
-    with open(path_dec, 'r') as f:
-        lines = f.readlines()
-    # A DEC file states the number of blocks in the line 
-    # after the NBLOCKS line
-    num_blocks = int(lines[lines.index('NBLOCKS\n')+1])
-    row_order = get_row_order(lines)
-    col_order = get_col_order(A_df, row_order, col_df)
-    return row_order, col_order
+    var_names = (
+        tuple(lp.col_names_)
+        if len(lp.col_names_) == n_cols
+        else tuple(f"var_{j}" for j in range(n_cols))
+    )
+    all_constr_names = (
+        tuple(lp.row_names_)
+        if len(lp.row_names_) == n_rows
+        else tuple(f"constr_{i}" for i in range(n_rows))
+    )
+
+    # Free HiGHS C++ memory immediately after extracting NumPy/SciPy buffers.
+    highs.clearModel()
+    del lp
+    del highs
+
+    if len(keep_rows) < n_rows:
+        keep_idx = np.asarray(keep_rows, dtype=np.int32)
+        a_mat = a_mat[keep_idx, :].tocsc()
+        rhs = rhs[keep_idx]
+        senses = senses[keep_idx]
+        constr_names = tuple(all_constr_names[i] for i in keep_rows)
+    else:
+        constr_names = all_constr_names
+
+    return LinearProgram(
+        c=c,
+        A=a_mat,
+        rhs=rhs,
+        senses=senses,
+        lb=lb,
+        ub=ub,
+        vtypes=vtypes,
+        var_names=var_names,
+        constr_names=constr_names,
+        obj_offset=obj_offset,
+        name=path.stem,
+    )
 
 
-def get_indices(order_df) -> list[Index[int, int]]:
-    ''' Create a list of tuples containing the starting index 
-    and ending index of each block. The input dataframe must be ordered
-    by blocks in an ascending fashion.
-    '''
-    df = order_df.copy()
-    df = df.reset_index(names='name')
-    
-    indices = []
-    # The first tuple pertains to Block 1. Master-only variables are
-    # pushed to the end section of order_df
-    max_k = int(df.block_id.max())
-    for k in range(1, max_k+1):
-        idx = df.loc[df['block_id'] == k].index
-        # The ending indice needs + 1 to support Python indexing
-        indices.append(
-            Index(idx.min(), idx.max()+1)
-            )
-    return indices
+def _parse_mps_with_gurobi(path: Path) -> LinearProgram:
+    """Reads an MPS file into a sparse LinearProgram using Gurobi."""
+    try:
+        import gurobipy as gp
+    except ImportError as exc:
+        raise ImportError(
+            "gurobipy is required when backend='gurobi'. "
+            "Install it with `uv sync --extra gurobi` or use backend='highs'."
+        ) from exc
+
+    env = gp.Env(empty=True)
+    env.setParam("OutputFlag", 0)
+    env.start()
+    try:
+        model = gp.read(str(path), env=env)
+        try:
+            a_csc = sp.csc_matrix(model.getA(), dtype=np.float64)
+            c = np.asarray(model.getAttr("Obj"), dtype=np.float64)
+            obj_offset = float(model.ObjCon)
+            if model.ModelSense == gp.GRB.MAXIMIZE:
+                c = -c
+                obj_offset = -obj_offset
+
+            lb = np.asarray(model.getAttr("LB"), dtype=np.float64)
+            ub = np.asarray(model.getAttr("UB"), dtype=np.float64)
+            vtypes = np.asarray(model.getAttr("VType"), dtype="<U1")
+            rhs = np.asarray(model.getAttr("RHS"), dtype=np.float64)
+            senses = np.asarray(model.getAttr("Sense"), dtype="<U1")
+            var_names = tuple(model.getAttr("VarName"))
+            constr_names = tuple(model.getAttr("ConstrName"))
+        finally:
+            model.dispose()
+    finally:
+        env.dispose()
+
+    return LinearProgram(
+        c=c,
+        A=a_csc,
+        rhs=rhs,
+        senses=senses,
+        lb=lb,
+        ub=ub,
+        vtypes=vtypes,
+        var_names=var_names,
+        constr_names=constr_names,
+        obj_offset=obj_offset,
+        name=path.stem,
+    )
 
 
-def parse_mps_dec(path_mps, path_dec) -> tuple[pd.DataFrame]:
-    """Return a tuple of five dataframes that define an instance"""
-    
-    c_df, A_df, b_df, ineq_df, col_df = parse_mps(path_mps)
-    row_order, col_order = get_orders(path_dec, A_df, col_df)
-    
-    # Permute the rows and columns of the dataframes
-    # such that we can use row_indices and col_indices to subset
-    # the dataframes according to blocks.
-    c_df = c_df.loc[col_order.index]
-    A_df = A_df.loc[row_order.index, col_order.index]
-    b_df = b_df.loc[row_order.index]
-    ineq_df = ineq_df.loc[row_order.index]
-    
-    col_df = col_df.loc[col_order.index]
-    
-    row_indices = get_indices(row_order)
-    col_indices = get_indices(col_order)
-    
-    # Find the number of subproblems or blocks
-    n_subproblems = len(col_indices)
-    
-    # If there are master-only variables, then we need to tag them
-    # by adding a special pair of indexes to row_indices and col_indices
-    # Master-only variables are permuted
-    # to the last section of the dataframes (think of the end columns of A_df)
-    last_var_idx_in_subp = col_indices[-1].end
-    num_total_vars = len(col_df)
-    
-    # There is a master-only variable when the last block stops short from
-    # covering the rest of the variables.
-    if last_var_idx_in_subp != num_total_vars:
-        row_indices.append(Index(None, None))
-        col_indices.append(Index(last_var_idx_in_subp, num_total_vars))
+def parse_mps(
+    path: str | Path,
+    backend: SolverBackendName = "highs",
+) -> LinearProgram:
+    """Parses an MPS file into a sparse LinearProgram.
 
-    return DWProblem(
-        obj_coeffs = c_df, 
-        A = A_df, 
-        rhs = b_df, 
-        inequalities = ineq_df, 
-        var_info = col_df, 
-        row_indices = row_indices, 
-        col_indices = col_indices, 
-        n_subproblems = n_subproblems,
-        master_size = row_indices[0].start)
+    Args:
+        path: Path to the ``.mps`` (or ``.mps.gz``) file.
+        backend: Reader backend (``"highs"`` by default, or ``"gurobi"``).
+
+    Returns:
+        Sparse ``LinearProgram`` with solver reader memory already released.
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If ``backend`` is unsupported or file parsing fails.
+    """
+    mps_path = Path(path)
+    if not mps_path.exists():
+        raise FileNotFoundError(f"MPS file not found: {mps_path}")
+
+    if backend == "highs":
+        return _parse_mps_with_highs(mps_path)
+    if backend == "gurobi":
+        return _parse_mps_with_gurobi(mps_path)
+    raise ValueError(
+        f"Unsupported MPS reader backend {backend!r}. "
+        "Expected 'highs' or 'gurobi'."
+    )
 
 
-def get_dataframe_orders(path_dec, A_df, col_df) -> tuple[pd.DataFrame, pd.DataFrame]:
-    print('\nParsing the DEC file...')
-    with open(path_dec, 'r') as f:
-        lines = f.readlines()
-    # A DEC file states the number of blocks in the line 
-    # after the NBLOCKS line
-    num_blocks = int(lines[lines.index('NBLOCKS\n')+1])
-    row_order = get_row_order(lines) 
-    col_order = get_col_order(A_df, row_order, col_df)
-    return row_order, col_order
+def parse_dec(path: str | Path) -> dict[str, int]:
+    """Parses a GCG DEC file mapping constraint names to block IDs.
+
+    Master constraints under ``MASTERCONSS`` receive block ID ``0``. Block
+    constraints under ``BLOCK <k>`` receive integer block ID ``k >= 1``.
+
+    Args:
+        path: Path to the ``.dec`` file.
+
+    Returns:
+        Dictionary mapping each constraint name to its block ID.
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If a constraint appears more than once or no blocks are
+            found.
+    """
+    dec_path = Path(path)
+    if not dec_path.exists():
+        raise FileNotFoundError(f"DEC file not found: {dec_path}")
+
+    constr_to_block: dict[str, int] = {}
+    cur_section: int | None = None
+    skip_next_value = False
+
+    with dec_path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("\\") or line.startswith("#"):
+                continue
+
+            if line in ("PRESOLVED", "NBLOCKS"):
+                cur_section = None
+                skip_next_value = True
+                continue
+
+            if line == "MASTERCONSS":
+                cur_section = 0
+                skip_next_value = False
+                continue
+
+            block_match = _BLOCK_HEADER_RE.fullmatch(line)
+            if block_match is not None:
+                block_id = int(block_match.group(1))
+                if block_id < 1:
+                    raise ValueError(
+                        f"Block IDs in DEC file must be >= 1, got {block_id}."
+                    )
+                cur_section = block_id
+                skip_next_value = False
+                continue
+
+            if skip_next_value:
+                skip_next_value = False
+                continue
+
+            if cur_section is not None:
+                if line in constr_to_block:
+                    raise ValueError(
+                        f"Constraint {line!r} is assigned to multiple blocks "
+                        f"in {dec_path}."
+                    )
+                constr_to_block[line] = cur_section
+
+    if not any(bid > 0 for bid in constr_to_block.values()):
+        raise ValueError(f"No subproblem blocks found in DEC file: {dec_path}")
+
+    return constr_to_block
 
 
-def parse_mps_with_orders(path_mps, row_order, col_order) -> DWProblem:
-    ''' Return a DWProblem instance.
-    '''
-    c_df, A_df, b_df, ineq_df, col_df = parse_mps(path_mps)
-    
-    # Permute the rows and columns of the dataframes
-    # such that we can use row_indices and col_indices to subset
-    # the dataframes according to blocks.
-    c_df = c_df.loc[col_order.index]
-    A_df = A_df.loc[row_order.index, col_order.index]
-    b_df = b_df.loc[row_order.index]
-    ineq_df = ineq_df.loc[row_order.index]
-    
-    col_df = col_df.loc[col_order.index]
-    
-    row_indices = get_indices(row_order)
-    col_indices = get_indices(col_order)
-    
-    # Find the number of subproblems or blocks
-    n_subproblems = len(col_indices)
-    
-    # If there are master-only variables, then we need to tag them
-    # by adding a special pair of indexes to row_indices and col_indices
-    # Master-only variables are permuted
-    # to the last section of the dataframes (think of the end columns of A_df)
-    last_var_idx_in_subp = col_indices[-1].end
-    num_total_vars = len(col_df)
-    
-    # There is a master-only variable, when the last block stops short from
-    # covering the rest of the variables.
-    if last_var_idx_in_subp != num_total_vars:
-        row_indices.append(Index(None, None))
-        col_indices.append(Index(last_var_idx_in_subp, num_total_vars))
-    
-    return DWProblem(
-        obj_coeffs = c_df, 
-        A = A_df, 
-        rhs = b_df, 
-        inequalities = ineq_df, 
-        var_info = col_df, 
-        row_indices = row_indices, 
-        col_indices = col_indices, 
-        n_subproblems = n_subproblems,
-        master_size = row_indices[0].start)
+def parse_mps_dec(
+    path_mps: str | Path,
+    path_dec: str | Path,
+    backend: SolverBackendName = "highs",
+) -> DWProblem:
+    """Parses MPS and DEC files directly into a sparse DWProblem.
 
+    Immediately drops the intermediate monolithic ``LinearProgram`` once
+    decomposed to minimize peak memory footprint.
 
+    Args:
+        path_mps: Path to the MPS optimization instance.
+        path_dec: Path to the GCG DEC decomposition file.
+        backend: Reader backend for the MPS file (``"highs"`` or ``"gurobi"``).
 
+    Returns:
+        Memory-efficient ``DWProblem`` containing only sparse master and block
+        matrices.
 
+    Raises:
+        ValueError: If any MPS constraint is missing from the DEC file or if
+            variables link multiple subproblem blocks.
+    """
+    lp = parse_mps(path_mps, backend=backend)
+    constr_to_block = parse_dec(path_dec)
 
-    
+    missing = [name for name in lp.constr_names if name not in constr_to_block]
+    if missing:
+        sample = ", ".join(repr(n) for n in missing[:5])
+        raise ValueError(
+            f"{len(missing)} constraint(s) from {path_mps} are missing in "
+            f"{path_dec} (e.g., {sample})."
+        )
+
+    row_block_ids = np.fromiter(
+        (constr_to_block[name] for name in lp.constr_names),
+        dtype=np.int32,
+        count=lp.num_constrs,
+    )
+
+    dw_problem = DWProblem.from_linear_program(lp, row_block_ids)
+
+    # Release the monolithic matrix before returning.
+    del lp
+    del constr_to_block
+    gc.collect()
+    return dw_problem

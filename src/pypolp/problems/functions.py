@@ -1,99 +1,100 @@
-from collections import namedtuple
+"""Helper builders for creating LinearProgram and DWProblem instances."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 
-from pypolp.problem_class import OptProblem, DWProblem
+from pypolp.problem_class import DWProblem, LinearProgram
 
 
+def build_default_dataframes(
+    c: np.ndarray,
+    A: np.ndarray,
+    b: np.ndarray,
+) -> tuple[
+    pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame
+]:
+    """Builds the 5-DataFrame problem representation with default <= / >=0.
 
-Index = namedtuple('Index', 'start end')
+    Provided for researchers who prefer inspecting or manipulating small
+    problems as Pandas DataFrames.
 
+    Args:
+        c: Objective coefficient vector of shape ``(n,)``.
+        A: 2D constraint matrix of shape ``(m, n)``.
+        b: Right-hand side vector of shape ``(m,)``.
 
-def convert_df_to_optproblem(
-        c_df: pd.DataFrame,
-        A_df: pd.DataFrame,
-        b_df: pd.DataFrame,
-        ineq_df: pd.DataFrame,
-        col_df: pd.DataFrame,
-        ) -> OptProblem:
-    ''' Return OptProblem (and DWProblem) from a set of dataframes.
-    '''
-    return OptProblem(c_df, A_df, b_df, ineq_df, col_df)
+    Returns:
+        Tuple ``(c_df, A_df, b_df, ineq_df, col_df)``.
+    """
+    m, n = A.shape
+    row_names = [f"constr_{i}" for i in range(m)]
+    col_names = [f"var_{j}" for j in range(n)]
 
-
-def convert_df_to_dwproblem(
-        c_df: pd.DataFrame,
-        A_df: pd.DataFrame,
-        b_df: pd.DataFrame,
-        ineq_df: pd.DataFrame,
-        col_df: pd.DataFrame,
-        row_indices: pd.DataFrame,
-        col_indices: pd.DataFrame,
-        n_subproblems: pd.DataFrame,
-        master_size: int
-        ) -> DWProblem:
-    ''' Return OptProblem (and DWProblem) from a set of dataframes.
-    '''
-    return DWProblem(
-        c_df, A_df, b_df, ineq_df, col_df,
-        row_indices, col_indices, n_subproblems, master_size)
-
-
-def convert_df_to_problems(
-        c_df: pd.DataFrame,
-        A_df: pd.DataFrame,
-        b_df: pd.DataFrame,
-        ineq_df: pd.DataFrame,
-        col_df: pd.DataFrame,
-        row_indices: pd.DataFrame,
-        col_indices: pd.DataFrame,
-        n_subproblems: pd.DataFrame,
-        master_size: int
-        ) -> tuple[OptProblem, DWProblem]:
-    ''' Return both OptProblem and DWProblem from a set of dataframes.
-    '''
-    return (
-        OptProblem(c_df, A_df, b_df, ineq_df, col_df),
-        DWProblem(c_df, A_df, b_df, ineq_df, col_df, row_indices, col_indices, n_subproblems, master_size)
-        )
-
-
-def convert_to_namedtuples(
-        indices: list[tuple[int], ...]
-        ) -> list[Index, ...]:
-    ''' Return a list of named tuples. Each tuple is (start_idx, end_idx).
-    '''
-    return [Index(*item) for item in indices]
-
-
-def get_dataframes(
-        c: np.array,
-        A: np.array,
-        b: np.array
-        ):
-    ''' Return a set of five dataframes to represent an optimization problem.
-    This problem assumes that variables are non-negative.
-    The sign is less than or equal to.
-    '''
-    row_names = [f'constr_{j}' for j in range(A.shape[0])]
-    col_names = [f'var_{k}' for k in range(A.shape[1])]
-    
-    c_df = pd.DataFrame(c, index=col_names, columns=['value'])
+    c_df = pd.DataFrame(c, index=col_names, columns=["value"])
     A_df = pd.DataFrame(A, index=row_names, columns=col_names)
-    b_df = pd.DataFrame(b, index=row_names, columns=['value'])
-    
-    ineq_df = pd.DataFrame(['L']*A.shape[0], index=row_names, columns=['value'])
-    
+    b_df = pd.DataFrame(b, index=row_names, columns=["value"])
+    ineq_df = pd.DataFrame(["L"] * m, index=row_names, columns=["value"])
     col_df = pd.DataFrame(
         {
-            'type': ['C']*A.shape[1],
-            'lower': [0] * A.shape[1],
-            'upper': [np.inf] * A.shape[1]
-            },
-        index = col_names
-        )
+            "type": ["C"] * n,
+            "lower": [0.0] * n,
+            "upper": [np.inf] * n,
+        },
+        index=col_names,
+    )
     return c_df, A_df, b_df, ineq_df, col_df
 
 
+def build_dw_pair(
+    c: Sequence[float] | np.ndarray,
+    A: np.ndarray,
+    b: Sequence[float] | np.ndarray,
+    row_slices: Sequence[tuple[int | None, int | None]],
+    col_slices: Sequence[tuple[int, int]],
+    master_size: int,
+    senses: Sequence[str] | None = None,
+    lb: Sequence[float] | None = None,
+    ub: Sequence[float] | None = None,
+    vtypes: Sequence[str] | None = None,
+    name: str = "problem",
+) -> tuple[LinearProgram, DWProblem]:
+    """Constructs both a monolithic LinearProgram and its decomposed DWProblem.
 
+    Args:
+        c: Objective coefficients.
+        A: 2D constraint matrix.
+        b: Right-hand side vector.
+        row_slices: Per-block ``(start, end)`` row ranges (with trailing
+            ``(None, None)`` if master-only variables exist).
+        col_slices: Matching ``(start, end)`` column ranges.
+        master_size: Number of leading rows belonging to the master.
+        senses: Optional constraint senses (defaults to all ``'L'``).
+        lb: Optional lower bounds (defaults to ``0.0``).
+        ub: Optional upper bounds (defaults to ``np.inf``).
+        vtypes: Optional variable types (defaults to all ``'C'``).
+        name: Problem name.
+
+    Returns:
+        Tuple ``(linear_program, dw_problem)``.
+    """
+    lp = LinearProgram.from_arrays(
+        c=c,
+        A=A,
+        rhs=b,
+        senses=senses,
+        lb=lb,
+        ub=ub,
+        vtypes=vtypes,
+        name=name,
+    )
+    dw = DWProblem.from_block_slices(
+        lp=lp,
+        row_slices=row_slices,
+        col_slices=col_slices,
+        master_size=master_size,
+    )
+    return lp, dw
